@@ -34,13 +34,10 @@ MOSCOS service bot
 │   ├── upgrade_events.sql
 │   └── upgrade_personal.sql
 │
-├── mysql_ai_service
-│   └── initdb
-│       └── dump.sql
-│
-├── schema_service
-│   ├── Dockerfile
-│   └── app.py
+├── migrations
+│   └── mysql_ai_service
+│       └── initdb
+│           └── dump.sql
 │
 ├── services
 │   ├── bot
@@ -55,6 +52,10 @@ MOSCOS service bot
 │   │   └── requirements.txt
 │   ├── scheduler
 │   │   ├── config.py
+│   │   ├── Dockerfile
+│   │   ├── main.py
+│   │   └── requirements.txt
+│   ├── schema_service
 │   │   ├── Dockerfile
 │   │   ├── main.py
 │   │   └── requirements.txt
@@ -87,7 +88,7 @@ docker compose up --build -d
 1. Положите SQL-дамп в каталог:
 
 ```bash
-mysql_ai_service/initdb/dump.sql
+migrations/mysql_ai_service/initdb/dump.sql
 ```
 
 2. Убедитесь, что в файле `.env` указаны корректные данные:
