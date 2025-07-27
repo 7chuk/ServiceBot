@@ -43,13 +43,18 @@ def save_event(event):
         })
         s.commit()
 
-while True:
-    msg = consumer.poll(1.0)
-    if not msg or msg.error():
-        continue
-    event = json.loads(msg.value())
-    try:
-        save_event(event)
-        logging.info("Event saved to DB")
-    except Exception as e:
-        logging.error("DB error: %s", e)
+def main() -> None:
+    while True:
+        msg = consumer.poll(1.0)
+        if not msg or msg.error():
+            continue
+        event = json.loads(msg.value())
+        try:
+            save_event(event)
+            logging.info("Event saved to DB")
+        except Exception as e:
+            logging.error("DB error: %s", e)
+
+
+if __name__ == "__main__":
+    main()

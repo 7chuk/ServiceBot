@@ -40,10 +40,6 @@ MOSCOS service bot
 │       └── initdb
 │           └── dump.sql
 │
-├── schema_service
-│   ├── Dockerfile
-│   └── app.py
-│
 ├── services
 │   ├── bot
 │   │   ├── config.py
@@ -57,6 +53,10 @@ MOSCOS service bot
 │   │   └── requirements.txt
 │   ├── scheduler
 │   │   ├── config.py
+│   │   ├── Dockerfile
+│   │   ├── main.py
+│   │   └── requirements.txt
+│   ├── schema_service
 │   │   ├── Dockerfile
 │   │   ├── main.py
 │   │   └── requirements.txt
@@ -128,4 +128,4 @@ SEMCHUK_MYSQL_PASSWORD=ваш_пароль
 
 ---
 
-© 2025 MOSCOS | MIT License
+© 2025 MOSCOS | [MIT License](LICENSE)
