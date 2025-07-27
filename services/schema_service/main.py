@@ -1,11 +1,19 @@
 import os
+import json
+import logging
+import threading
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import create_engine, Column, String, Integer, Text, TIMESTAMP, func
 from sqlalchemy.orm import sessionmaker, declarative_base
+from confluent_kafka import Producer, Consumer
 from dotenv import load_dotenv
 
 load_dotenv()
+logging.basicConfig(level=logging.INFO)
+
+KAFKA_BROKERS = os.getenv("KAFKA_BROKERS")
+SCHEMA_TOPIC = os.getenv("KAFKA_TOPICS_SCHEMA", "schema_updates")
 
 DATABASE_URL = (
     f"mysql+pymysql://{os.getenv('DB_USERNAME')}:{os.getenv('DB_PASSWORD')}"
@@ -15,7 +23,48 @@ DATABASE_URL = (
 engine = create_engine(DATABASE_URL)
 SessionLocal = sessionmaker(bind=engine)
 
+producer = Producer({"bootstrap.servers": KAFKA_BROKERS})
+consumer = Consumer({
+    "bootstrap.servers": KAFKA_BROKERS,
+    "group.id": "schema_service",
+    "auto.offset.reset": "earliest",
+})
+consumer.subscribe([SCHEMA_TOPIC])
+
 Base = declarative_base()
+
+
+def consume_updates():
+    """Background thread consuming schema updates from Kafka."""
+    logging.info("Schema consumer started")
+    while True:
+        msg = consumer.poll(1.0)
+        if not msg or msg.error():
+            continue
+        try:
+            data = json.loads(msg.value())
+            save_description(FieldDescriptionSchema(**data))
+            logging.info("Schema update applied from Kafka: %s", data)
+        except Exception as e:
+            logging.error("Failed to process schema update: %s", e)
+
+
+def save_description(desc: BaseModel):
+    """Insert or update description in DB."""
+    db = SessionLocal()
+    field_desc = db.query(FieldDescription).filter_by(
+        table_name=desc.table_name,
+        field_name=desc.field_name,
+    ).first()
+
+    if field_desc:
+        field_desc.description = desc.description
+    else:
+        field_desc = FieldDescription(**desc.dict())
+        db.add(field_desc)
+
+    db.commit()
+    return field_desc
 
 class FieldDescription(Base):
     __tablename__ = 'field_descriptions'
@@ -36,19 +85,9 @@ class FieldDescriptionSchema(BaseModel):
 
 @app.post("/describe-field/")
 def describe_field(desc: FieldDescriptionSchema):
-    db = SessionLocal()
-    field_desc = db.query(FieldDescription).filter_by(
-        table_name=desc.table_name,
-        field_name=desc.field_name
-    ).first()
-
-    if field_desc:
-        field_desc.description = desc.description
-    else:
-        field_desc = FieldDescription(**desc.dict())
-        db.add(field_desc)
-
-    db.commit()
+    save_description(desc)
+    producer.produce(SCHEMA_TOPIC, json.dumps(desc.dict()).encode())
+    producer.flush()
     return {"status": "success", "description": desc.description}
 
 @app.get("/describe-field/{table_name}/{field_name}")
@@ -61,3 +100,9 @@ def get_field_description(table_name: str, field_name: str):
     if not desc:
         raise HTTPException(status_code=404, detail="Описание не найдено.")
     return desc
+
+
+@app.on_event("startup")
+def _start_consumer():
+    thread = threading.Thread(target=consume_updates, daemon=True)
+    thread.start()

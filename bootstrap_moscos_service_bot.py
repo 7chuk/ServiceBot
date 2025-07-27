@@ -375,15 +375,20 @@ def scaffold(root: Path, force: bool) -> None:
                         s.commit()
                         return tid
 
-                while True:
-                    m = consumer.poll(1.0)
-                    if not m or m.error(): continue
-                    data = json.loads(m.value())
-                    try:
-                        tid = save(data["draft"], data["source"])
-                        logging.info("Task %s saved", tid)
-                    except Exception as e:
-                        logging.error("DB error: %s", e)
+                def main():
+                    while True:
+                        m = consumer.poll(1.0)
+                        if not m or m.error():
+                            continue
+                        data = json.loads(m.value())
+                        try:
+                            tid = save(data["draft"], data["source"])
+                            logging.info("Task %s saved", tid)
+                        except Exception as e:
+                            logging.error("DB error: %s", e)
+
+                if __name__ == "__main__":
+                    main()
             """,
         },
         "scheduler": {
