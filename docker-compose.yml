@@ -36,6 +36,7 @@ services:
   schema_service:
     build: ./services/schema_service
     container_name: schema_service
+    env_file: .env
     environment:
       DB_HOST: mysql_semchuk
       DB_USERNAME: ${SEMCHUK_MYSQL_USER}
@@ -46,6 +47,8 @@ services:
     depends_on:
       mysql_semchuk:
         condition: service_healthy
+      kafka:
+        condition: service_started
 
   zookeeper:
     image: bitnami/zookeeper:3.9

@@ -1,5 +1,7 @@
 fastapi
-pydantic
+uvicorn
 sqlalchemy
 pymysql
 python-dotenv
+confluent-kafka
+pydantic
