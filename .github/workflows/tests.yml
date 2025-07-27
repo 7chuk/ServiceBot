@@ -9,6 +9,7 @@ jobs:
       with:
         python-version: '3.x'
     - name: Install dependencies
-      run: pip install pytest
+      run: |
+        pip install pytest SQLAlchemy
     - name: Run tests
       run: pytest -q
