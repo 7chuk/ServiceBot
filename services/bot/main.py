@@ -5,8 +5,8 @@ import re
 import traceback
 
 from aiogram import Bot, Dispatcher, types, F
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from confluent_kafka import Producer
 from config import cfg
 import openai
@@ -19,8 +19,8 @@ openai.api_key = conf["openai"]["key"]
 bot = Bot(token=conf["telegram"]["token"])
 dp = Dispatcher()
 
-engine = create_engine(conf["db_url"], future=True)
-Session = sessionmaker(engine, expire_on_commit=False)
+engine = create_async_engine(conf["db_url"]) 
+Session = async_sessionmaker(engine, expire_on_commit=False)
 producer = Producer({"bootstrap.servers": conf["kafka"]["brokers"]})
 
 MENTION_RE = re.compile(r"\bбот\b|@MoscosAlertBot", re.I)
@@ -42,12 +42,15 @@ async def cmd_about(m: types.Message):
 
 @dp.message(F.text.startswith("/mytasks"))
 async def cmd_mytasks(m: types.Message):
-    with Session() as s:
-        rows = s.execute(
-            text("SELECT id, type, description, remind_at, status FROM events "
-                 "WHERE (assignee_id=:u OR created_by=:u) AND status IN ('active','notified') ORDER BY remind_at"),
-            {"u": m.from_user.id}
-        ).all()
+    async with Session() as s:
+        res = await s.execute(
+            text(
+                "SELECT id, type, description, remind_at, status FROM events "
+                "WHERE (assignee_id=:u OR created_by=:u) AND status IN ('active','notified') ORDER BY remind_at"
+            ),
+            {"u": m.from_user.id},
+        )
+        rows = res.all()
 
     if not rows:
         return await m.reply("✅ Нет активных задач.")
@@ -67,19 +70,20 @@ async def cmd_done(m: types.Message):
         return await m.reply("Используй: /done <id>")
 
     task_id = int(parts[1])
-    with Session() as s:
-        s.execute(text("UPDATE events SET status='done' WHERE id=:id"), {"id": task_id})
-        s.commit()
+    async with Session() as s:
+        await s.execute(text("UPDATE events SET status='done' WHERE id=:id"), {"id": task_id})
+        await s.commit()
 
     await m.reply(f"✅ Задача #{task_id} завершена!")
 
 
 @dp.message(F.text.startswith("/roles"))
 async def cmd_roles(m: types.Message):
-    with Session() as s:
-        rows = s.execute(
+    async with Session() as s:
+        res = await s.execute(
             text("SELECT u.first_name, role_name, keywords FROM responsibilities r JOIN users u ON u.id=r.user_id")
-        ).all()
+        )
+        rows = res.all()
 
     msg = "\n".join(f"{n} — {r} ({', '.join(kws)})" for n, r, kws in rows) or "Роли и ключевые слова не заданы."
     await m.reply(msg)
@@ -88,9 +92,9 @@ async def cmd_roles(m: types.Message):
 @dp.callback_query(F.data.startswith("done:"))
 async def cb_done(c: types.CallbackQuery):
     task_id = int(c.data.split(":")[1])
-    with Session() as s:
-        s.execute(text("UPDATE events SET status='done' WHERE id=:id"), {"id": task_id})
-        s.commit()
+    async with Session() as s:
+        await s.execute(text("UPDATE events SET status='done' WHERE id=:id"), {"id": task_id})
+        await s.commit()
 
     await c.message.edit_text(f"✅ Задача #{task_id} выполнена!")
 
@@ -98,9 +102,9 @@ async def cb_done(c: types.CallbackQuery):
 @dp.callback_query(F.data.startswith("fail:"))
 async def cb_fail(c: types.CallbackQuery):
     task_id = int(c.data.split(":")[1])
-    with Session() as s:
-        s.execute(text("UPDATE events SET status='failed' WHERE id=:id"), {"id": task_id})
-        s.commit()
+    async with Session() as s:
+        await s.execute(text("UPDATE events SET status='failed' WHERE id=:id"), {"id": task_id})
+        await s.commit()
 
     await c.message.edit_text(f"❌ Задача #{task_id} отмечена как НЕ выполнена!")
 
@@ -114,14 +118,20 @@ async def on_message(m: types.Message):
         await m.reply(answer, parse_mode="Markdown")
         return
 
-    with Session() as s:
-        s.execute(
-            text("INSERT INTO users (id, username, first_name, last_name) "
-                 "VALUES (:id, :un, :fn, :ln) ON CONFLICT DO NOTHING"),
-            {"id": m.from_user.id, "un": m.from_user.username,
-             "fn": m.from_user.first_name, "ln": m.from_user.last_name}
+    async with Session() as s:
+        await s.execute(
+            text(
+                "INSERT INTO users (id, username, first_name, last_name) "
+                "VALUES (:id, :un, :fn, :ln) ON CONFLICT DO NOTHING"
+            ),
+            {
+                "id": m.from_user.id,
+                "un": m.from_user.username,
+                "fn": m.from_user.first_name,
+                "ln": m.from_user.last_name,
+            },
         )
-        s.commit()
+        await s.commit()
 
     payload = {
         "message_id": m.message_id,

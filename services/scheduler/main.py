@@ -1,7 +1,7 @@
 import asyncio
 import logging
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -11,22 +11,24 @@ from config import cfg
 logging.basicConfig(level=logging.INFO)
 conf = cfg()
 
-engine = create_engine(conf["db_url"], future=True)
-Session = sessionmaker(engine, expire_on_commit=False)
+engine = create_async_engine(conf["db_url"])
+Session = async_sessionmaker(engine, expire_on_commit=False)
 bot = Bot(token=conf["telegram"]["token"])
 
 async def remind_events():
     now = dt.datetime.now(dt.UTC)
     logging.info("Проверка задач для напоминаний: %s", now.isoformat())
 
-    with Session() as s:
-        rows = s.execute(text("""
+    async with Session() as s:
+        res = await s.execute(text("""
             SELECT id, description, assignee_id, chat_id, remind_at
             FROM events
             WHERE status = 'active'
               AND remind_at IS NOT NULL
               AND remind_at <= :now
-        """), {"now": now}).all()
+        """), {"now": now})
+
+        rows = res.all()
 
         logging.info("Найдено напоминаний: %d", len(rows))
 
@@ -54,25 +56,26 @@ async def remind_events():
 
                 logging.info(f"Отправлено напоминание #{r.id}")
 
-                s.execute(text("UPDATE events SET status='notified' WHERE id=:id"), {"id": r.id})
+                await s.execute(text("UPDATE events SET status='notified' WHERE id=:id"), {"id": r.id})
 
             except Exception as e:
                 logging.error(f"Ошибка отправки напоминания #{r.id}: {e}")
 
-        s.commit()
+        await s.commit()
 
 async def auto_remind_overdue_tasks():
     now = dt.datetime.now(dt.UTC)
     logging.info("Проверка просроченных задач: %s", now.isoformat())
 
-    with Session() as s:
-        rows = s.execute(text("""
+    async with Session() as s:
+        res = await s.execute(text("""
             SELECT id, description, assignee_id, chat_id, remind_at
             FROM events
             WHERE status = 'active'
               AND remind_at IS NOT NULL
               AND remind_at < :now - interval '1 hour'
-        """), {"now": now}).all()
+        """), {"now": now})
+        rows = res.all()
 
         for r in rows:
             try:

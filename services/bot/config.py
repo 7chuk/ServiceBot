@@ -13,7 +13,7 @@ def cfg():
             },
         },
         "db_url": (
-            f"postgresql+psycopg2://{os.getenv('POSTGRES_USER')}:"
+            f"postgresql+asyncpg://{os.getenv('POSTGRES_USER')}:"
             f"{os.getenv('POSTGRES_PASSWORD')}@postgres:5432/{os.getenv('POSTGRES_DB')}"
         ),
         "telegram": {
