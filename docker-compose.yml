@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   postgres:
     image: postgres:16-alpine
@@ -31,18 +29,23 @@ services:
       - mysql-semchuk-data:/var/lib/mysql
       - ./migrations/mysql_ai_service/initdb:/docker-entrypoint-initdb.d
     healthcheck:
-      test: [ "CMD-SHELL", "mysqladmin ping -u root -p${SEMCHUK_MYSQL_ROOT_PASSWORD}" ]
+      test: ["CMD-SHELL", "mysqladmin ping -u root -p${SEMCHUK_MYSQL_ROOT_PASSWORD}"]
       interval: 10s
       retries: 5
 
-  # schema_service:
-  #   build: ./schema_service
-  #   container_name: schema_service
-  #   ports:
-  #     - "5001:5001"
-  #   depends_on:
-  #     mysql_semchuk:
-  #       condition: service_healthy
+  schema_service:
+    build: ./services/schema_service
+    container_name: schema_service
+    environment:
+      DB_HOST: mysql_semchuk
+      DB_USERNAME: ${SEMCHUK_MYSQL_USER}
+      DB_PASSWORD: ${SEMCHUK_MYSQL_PASSWORD}
+      DB_NAME: ${SEMCHUK_MYSQL_DATABASE}
+    ports:
+      - "5001:5001"
+    depends_on:
+      mysql_semchuk:
+        condition: service_healthy
 
   zookeeper:
     image: bitnami/zookeeper:3.9
