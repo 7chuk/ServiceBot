@@ -1,5 +1,5 @@
 fastapi
 pydantic
-sqlalchemy
+SQLAlchemy==2.0.30
 pymysql
 python-dotenv
