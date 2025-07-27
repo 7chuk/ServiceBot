@@ -124,4 +124,4 @@ SEMCHUK_MYSQL_PASSWORD=ваш_пароль
 
 ---
 
-© 2025 MOSCOS | MIT License
+© 2025 MOSCOS | [MIT License](LICENSE)
