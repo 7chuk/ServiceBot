@@ -32,7 +32,8 @@ MOSCOS service bot
 │   ├── init.sql
 │   ├── init_events.sql
 │   ├── upgrade_events.sql
-│   └── upgrade_personal.sql
+│   ├── upgrade_personal.sql
+│   └── dump.sql
 │
 ├── migrations
 │   └── mysql_ai_service
@@ -90,6 +91,9 @@ docker compose up --build -d
 ```bash
 migrations/mysql_ai_service/initdb/dump.sql
 ```
+
+Файл `database/dump.sql` содержит пример дампа для PostgreSQL и также загружается
+при старте контейнера.
 
 2. Убедитесь, что в файле `.env` указаны корректные данные:
 
