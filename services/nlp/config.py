@@ -9,7 +9,8 @@ def cfg():
             "topics": {
                 "raw": os.getenv("KAFKA_TOPICS_RAW"),
                 "tasks": os.getenv("KAFKA_TOPICS_TASKS"),
-                "events": os.getenv("KAFKA_TOPICS_EVENTS")
+                "events": os.getenv("KAFKA_TOPICS_EVENTS"),
+                "schema": os.getenv("KAFKA_TOPICS_SCHEMA")
             },
         },
         "db_url": (
