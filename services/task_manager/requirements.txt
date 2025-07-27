@@ -1,0 +1,7 @@
+aiogram==3.5.0
+asyncio
+confluent-kafka==2.4.0
+SQLAlchemy==2.0.30
+psycopg2-binary==2.9.9
+openai==1.23.0        # Только для nlp/
+APScheduler==3.10.4   # Только для scheduler/
