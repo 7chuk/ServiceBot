@@ -15,7 +15,11 @@ BOT_PATH = ROOT / 'services' / 'bot' / 'main.py'
 def load_funcs(path, names, extra_globals=None):
     source = Path(path).read_text()
     tree = ast.parse(source)
-    body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    body = [
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name in names
+    ]
     mod = ast.Module(body=body, type_ignores=[])
     ns = {}
     if extra_globals:
