@@ -3,21 +3,27 @@ CREATE TABLE IF NOT EXISTS users (
     username   TEXT,
     first_name TEXT,
     last_name  TEXT,
-    joined_at  TIMESTAMP WITH TIME ZONE DEFAULT now()
+    joined_at  TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TYPE IF NOT EXISTS task_status
-  AS ENUM ('new','in_progress','done','cancelled');
+CREATE TABLE IF NOT EXISTS context (
+    context_id  SERIAL PRIMARY KEY,
+    chat_id     BIGINT NOT NULL,
+    topic       TEXT,
+    last_message TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
 
 CREATE TABLE IF NOT EXISTS tasks (
-    id          SERIAL PRIMARY KEY,
-    creator_id  BIGINT REFERENCES users(id),
-    assignee_id BIGINT REFERENCES users(id),
-    description TEXT NOT NULL,
-    created_at  TIMESTAMP WITH TIME ZONE DEFAULT now(),
-    due_at      TIMESTAMP WITH TIME ZONE,
-    status      task_status DEFAULT 'new',
-    closed_at   TIMESTAMP WITH TIME ZONE
+    task_id      SERIAL PRIMARY KEY,
+    author_id    INTEGER NOT NULL,
+    executor_id  INTEGER,
+    message_id   BIGINT NOT NULL,
+    chat_id      BIGINT NOT NULL,
+    message_text TEXT NOT NULL,
+    deadline     TIMESTAMPTZ,
+    status       VARCHAR(20) DEFAULT 'pending',
+    context_id   BIGINT REFERENCES context(context_id),
+    created_at   TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
