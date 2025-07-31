@@ -1,7 +1,36 @@
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+
 .env
+.env.*
+.venv/
+db-data/
 .idea/
 .vscode/
-db-data/
-.venv/
+
+# Mac OS system files
+.DS_Store
+
+# SQLite/other local DBs
+*.sqlite3
+*.db
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Docker
+*.log
+
+# Мусор от тестов
+coverage/
+htmlcov/
+.tox/
+.nox/
+.pytest_cache/
+
+# Секретные ключи и дампы
+mysql_ai_service/initdb/dump.sql
+database/dump.sql
+database/dump.example.sql
