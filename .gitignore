@@ -31,6 +31,5 @@ htmlcov/
 .pytest_cache/
 
 # Секретные ключи и дампы
-mysql_ai_service/initdb/dump.sql
 database/dump.sql
 database/dump.example.sql

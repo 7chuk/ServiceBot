@@ -1,8 +1,0 @@
-fastapi
-pydantic
-SQLAlchemy==2.0.30
-uvicorn
-sqlalchemy
-pymysql
-python-dotenv
-confluent-kafka

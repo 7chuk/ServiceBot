@@ -15,40 +15,6 @@ services:
       interval: 10s
       retries: 5
 
-  mysql_semchuk:
-    image: mysql:8
-    container_name: mysql_semchuk
-    environment:
-      MYSQL_ROOT_PASSWORD: ${SEMCHUK_MYSQL_ROOT_PASSWORD}
-      MYSQL_DATABASE: ${SEMCHUK_MYSQL_DATABASE}
-      MYSQL_USER: ${SEMCHUK_MYSQL_USER}
-      MYSQL_PASSWORD: ${SEMCHUK_MYSQL_PASSWORD}
-    ports:
-      - "3308:3306"
-    volumes:
-      - mysql-semchuk-data:/var/lib/mysql
-      - ./migrations/mysql_ai_service/initdb:/docker-entrypoint-initdb.d
-    healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -u root -p${SEMCHUK_MYSQL_ROOT_PASSWORD}"]
-      interval: 10s
-      retries: 5
-
-  schema_service:
-    build: ./services/schema_service
-    container_name: schema_service
-    env_file: .env
-    environment:
-      DB_HOST: mysql_semchuk
-      DB_USERNAME: ${SEMCHUK_MYSQL_USER}
-      DB_PASSWORD: ${SEMCHUK_MYSQL_PASSWORD}
-      DB_NAME: ${SEMCHUK_MYSQL_DATABASE}
-    ports:
-      - "5001:5001"
-    depends_on:
-      mysql_semchuk:
-        condition: service_healthy
-      kafka:
-        condition: service_started
 
   zookeeper:
     image: bitnami/zookeeper:3.9
@@ -73,8 +39,6 @@ services:
         condition: service_started
       postgres:
         condition: service_healthy
-      schema_service:
-        condition: service_started
 
   nlp:
     build: ./services/nlp
@@ -84,8 +48,6 @@ services:
         condition: service_started
       postgres:
         condition: service_healthy
-      schema_service:
-        condition: service_started
 
   task_manager:
     build: ./services/task_manager
@@ -107,4 +69,3 @@ services:
 
 volumes:
   db-data:
-  mysql-semchuk-data:
