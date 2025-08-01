@@ -3,7 +3,7 @@ import logging
 from confluent_kafka import Consumer
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
-from config import cfg
+from core.config import cfg
 
 logging.basicConfig(level=logging.INFO)
 conf = cfg()

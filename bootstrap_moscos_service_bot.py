@@ -229,7 +229,7 @@ def scaffold(root: Path, force: bool) -> None:
                 from confluent_kafka import Producer
                 from sqlalchemy import create_engine
                 from sqlalchemy.orm import sessionmaker
-                from config import cfg
+                from core.config import cfg
 
                 logging.basicConfig(level=logging.INFO)
                 conf = cfg()
@@ -288,7 +288,7 @@ def scaffold(root: Path, force: bool) -> None:
                 import json, logging
                 from confluent_kafka import Consumer, Producer
                 import openai
-                from config import cfg
+                from core.config import cfg
 
                 logging.basicConfig(level=logging.INFO)
                 conf = cfg()
@@ -347,7 +347,7 @@ def scaffold(root: Path, force: bool) -> None:
                 from confluent_kafka import Consumer
                 from sqlalchemy import create_engine, text
                 from sqlalchemy.orm import sessionmaker
-                from config import cfg
+                from core.config import cfg
 
                 logging.basicConfig(level=logging.INFO)
                 conf = cfg()
@@ -405,7 +405,7 @@ def scaffold(root: Path, force: bool) -> None:
                 from sqlalchemy.orm import sessionmaker
                 from aiogram import Bot
                 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-                from config import cfg
+                from core.config import cfg
 
                 logging.basicConfig(level=logging.INFO)
                 conf = cfg()
@@ -456,11 +456,14 @@ def scaffold(root: Path, force: bool) -> None:
         CMD ["python", "-m", "main"]
     """)
 
-    # ── запись сервисных файлов ──────────────────────────────────────────
+    # ── запись общих и сервисных файлов ─────────────────────────────────-
+    core_dir = root / "core"
+    write(core_dir / "__init__.py", "from .config import cfg\n", force)
+    write(core_dir / "config.py", config_py, force)
+
     for name, files in services.items():
         svc_dir = root / "services" / name
         write(svc_dir / "Dockerfile", dockerfile, force)
-        write(svc_dir / "config.py", config_py, force)
         for fname, cnt in files.items():
             write(svc_dir / fname, textwrap.dedent(cnt), force)
 

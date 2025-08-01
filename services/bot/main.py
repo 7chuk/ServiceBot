@@ -8,7 +8,7 @@ from aiogram import Bot, Dispatcher, types, F
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from confluent_kafka import Producer
-from config import cfg
+from core.config import cfg
 import openai
 
 logging.basicConfig(level=logging.INFO)

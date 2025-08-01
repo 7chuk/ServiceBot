@@ -2,7 +2,7 @@ import json
 import logging
 from confluent_kafka import Consumer, Producer
 import openai
-from config import cfg
+from core.config import cfg
 import datetime as dt
 
 logging.basicConfig(level=logging.INFO)

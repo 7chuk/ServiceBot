@@ -6,7 +6,7 @@ from aiogram import Bot
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import datetime as dt
-from config import cfg
+from core.config import cfg
 
 logging.basicConfig(level=logging.INFO)
 conf = cfg()
