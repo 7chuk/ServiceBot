@@ -14,7 +14,6 @@ services:
       interval: 10s
       retries: 5
 
-
   zookeeper:
     image: bitnami/zookeeper:3.9
     environment:
@@ -31,40 +30,56 @@ services:
       - zookeeper
 
   bot:
-    build: ./services/bot
+    build:
+      context: .
+      dockerfile: services/bot/Dockerfile
     env_file: .env
+    working_dir: /app/services/bot
     depends_on:
       kafka:
         condition: service_started
       postgres:
         condition: service_healthy
+    restart: unless-stopped
 
   nlp:
-    build: ./services/nlp
+    build:
+      context: .
+      dockerfile: services/nlp/Dockerfile
     env_file: .env
+    working_dir: /app/services/nlp
     depends_on:
       kafka:
         condition: service_started
       postgres:
         condition: service_healthy
+    restart: unless-stopped
 
   task_manager:
-    build: ./services/task_manager
+    build:
+      context: .
+      dockerfile: services/task_manager/Dockerfile
     env_file: .env
+    working_dir: /app/services/task_manager
     depends_on:
       kafka:
         condition: service_started
       postgres:
         condition: service_healthy
+    restart: unless-stopped
 
   scheduler:
-    build: ./services/scheduler
+    build:
+      context: .
+      dockerfile: services/scheduler/Dockerfile
     env_file: .env
+    working_dir: /app/services/scheduler
     depends_on:
       kafka:
         condition: service_started
       postgres:
         condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   db-data:

@@ -67,12 +67,12 @@ async def cmd_health(m: types.Message):
             max_tokens=1,
             messages=[{"role": "user", "content": ""}],
         )
-        results.append("✅ OpenAI")
+        results.append("✅ AI")
     except Exception as e:
-        results.append(f"❌ OpenAI ({e})")
+        results.append(f"❌ AI ({e})")
 
     status_msg = " | ".join(results)
-    await m.reply(f"📊 *Health‑check*\n{status_msg}", parse_mode="Markdown")
+    await m.reply(f"📊 *Проверка сервиса*\n{status_msg}", parse_mode="Markdown")
 
 
 @dp.message(F.text.in_({"/demo"}))
@@ -243,14 +243,14 @@ def ask_llm(user_text: str) -> str:
                     "Ты корпоративный ассистент и координатор команды. "
                     "Отвечай понятно, с примерами, по делу. "
                     "Не придумывай фактов, не гадай про людей. "
-                    "Если вопрос о логистике, управлении задачами, автоматизации — подскажи на опыте."},
+                    "Если вопрос о логистике, управлении задачами, автоматизации — подскажи на опыте."
+                },
                 {"role": "user", "content": user_text}
-            ]
+            ],
         )
         return resp.choices[0].message.content.strip()
     except Exception as e:
-        traceback.print_exc()
-        logging.error(f"Q&A LLM error: {e}")
+        logging.exception("Q&A LLM error")
         return "🤖 Не могу сейчас ответить, попробуйте позже."
 
 
