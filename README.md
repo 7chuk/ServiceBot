@@ -74,6 +74,17 @@ cp .env.example .env   # Укажите свои токены и пароли
 docker compose up --build -d
 ```
 
+## Переменные окружения
+
+Перед запуском необходимо задать в файле `.env` следующие переменные:
+
+* `TELEGRAM_TOKEN` — токен Telegram-бота;
+* `KAFKA_BROKERS` — адреса брокеров Kafka;
+* `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` — параметры доступа к PostgreSQL;
+* `OPENAI_API_KEY` — ключ API для OpenAI.
+
+Пример заполнения доступен в файле `.env.example`.
+
 ## Running tests
 
 Install development dependencies and execute the test suite with `pytest`:
