@@ -1,3 +1,10 @@
-confluent-kafka==2.4.0
-SQLAlchemy==2.0.30
-psycopg2-binary==2.9.9
+# --- базовые библиотеки ---
+SQLAlchemy==2.0.30       # ORM
+psycopg2-binary==2.9.9   # драйвер PostgreSQL (sync)
+confluent-kafka==2.4.0   # Kafka client
+python-dotenv==1.0.1     # .env‑файлы
+pytz>=2024.1,<2025.0
+
+# --- опционально, если используете async модели ---
+pydantic==2.7.3
+asyncpg==0.29.0

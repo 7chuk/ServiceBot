@@ -1,137 +1,173 @@
+"""
+services/scheduler/main.py
+====================
+Сервис‑планировщик напоминаний (Telegram → PostgreSQL).
+
+© MOSCOS, 2025
+"""
+
 import asyncio
 import logging
 import signal
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker
+from datetime import datetime, timedelta
+from typing import Any, Mapping, Optional
+
 from aiogram import Bot
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-import datetime as dt
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from core.config import cfg
+from core.constants import DEFAULT_TIMEZONE  # pytz.timezone("Europe/Moscow")
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-conf = cfg()
+# ────────────── КОНФИГ И НАСТРОЙКИ ──────────────
 
-engine = create_engine(conf["db_url"], future=True)
-Session = sessionmaker(engine, expire_on_commit=False)
-bot = Bot(token=conf["telegram"]["token"])
+CONF = cfg()
+BOT: Bot = Bot(token=CONF.telegram.token)
+CHECK_INTERVAL_SEC = 60         # интервал проверки напоминаний, секунд
+OVERDUE_INTERVAL_MIN = 60       # "просрочка" - сколько минут назад
 
-def build_keyboard(task_id):
-    """Формирует инлайн-клавиатуру для статуса задачи."""
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
+ENGINE = create_async_engine(CONF.db.async_url, echo=False, future=True)
+SessionFactory = async_sessionmaker(ENGINE, expire_on_commit=False)
+
+# ────────────── ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ──────────────
+
+def build_keyboard(task_id: int) -> InlineKeyboardMarkup:
+    """Инлайн-клавиши для статуса задачи."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[
             InlineKeyboardButton(text="✅ Выполнено", callback_data=f"done:{task_id}"),
             InlineKeyboardButton(text="❌ Не выполнено", callback_data=f"fail:{task_id}")
-        ]
-    ])
+        ]]
+    )
 
-def build_mention(assignee_id):
-    """Генерирует упоминание исполнителя."""
+def mention(assignee_id: Optional[int]) -> str:
+    """HTML-упоминание пользователя Telegram."""
     return f"<a href='tg://user?id={assignee_id}'>исполнитель</a>" if assignee_id else ""
 
-async def remind_events():
-    now = dt.datetime.now(dt.UTC)
-    logging.info("Проверка задач для напоминаний: %s", now.isoformat())
+async def _fetch_events(session, sql: str, params: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Унифицированная выборка событий — список RowMapping."""
+    res = await session.execute(text(sql), params)
+    return res.mappings().all()
 
-    with Session() as s:
-        rows = s.execute(text("""
+# ────────────── ЛОГИКА ОТПРАВКИ НАПОМИНАНИЙ ──────────────
+
+async def remind_events() -> None:
+    """Отправляет напоминания по задачам с наступившим дедлайном."""
+    now = datetime.now(DEFAULT_TIMEZONE)
+    logging.info("🔔 Проверка актуальных напоминаний: %s", now.isoformat())
+
+    async with SessionFactory() as session:
+        events = await _fetch_events(session, """
             SELECT id, description, assignee_id, chat_id, remind_at
-            FROM events
-            WHERE status = 'active'
-              AND remind_at IS NOT NULL
-              AND remind_at <= :now
-        """), {"now": now}).all()
+              FROM events
+             WHERE status = 'active'
+               AND remind_at IS NOT NULL
+               AND remind_at <= :now
+        """, {"now": now})
 
-        logging.info("Найдено напоминаний: %d", len(rows))
+        if not events:
+            logging.info("Нет задач для напоминания.")
+            return
 
-        for r in rows:
+        for ev in events:
             try:
-                kb = build_keyboard(r.id)
-                mention = build_mention(r.assignee_id)
-                text_msg = (
-                    f"⏰ Напоминание: <b>{r.description}</b>\n"
-                    f"{mention}\n"
-                    f"Срок: {r.remind_at.strftime('%d.%m %H:%M UTC')}"
-                )
-
-                await bot.send_message(
-                    chat_id=r.chat_id,
-                    text=text_msg,
+                await BOT.send_message(
+                    chat_id=ev["chat_id"],
+                    text=(
+                        f"⏰ Напоминание: <b>{ev['description']}</b>\n"
+                        f"{mention(ev['assignee_id'])}\n"
+                        f"Срок: {ev['remind_at'].astimezone(DEFAULT_TIMEZONE):%d.%m %H:%M МСК}"
+                    ),
                     parse_mode="HTML",
-                    reply_markup=kb
+                    reply_markup=build_keyboard(ev["id"]),
                 )
-                logging.info(f"Отправлено напоминание #{r.id}")
-
-                # Помечаем задачу как "notified"
-                s.execute(text("UPDATE events SET status='notified' WHERE id=:id"), {"id": r.id})
-
+                logging.info("Напоминание #%s отправлено.", ev["id"])
+                await session.execute(
+                    text("UPDATE events SET status = 'notified' WHERE id = :id"),
+                    {"id": ev["id"]},
+                )
             except Exception as e:
-                logging.error(f"Ошибка отправки напоминания #{r.id}: {e}")
+                logging.error("Ошибка отправки напоминания #%s: %s", ev["id"], e)
 
-        s.commit()
+        await session.commit()
 
-async def auto_remind_overdue_tasks():
-    now = dt.datetime.now(dt.UTC)
-    logging.info("Проверка просроченных задач: %s", now.isoformat())
+async def remind_overdue() -> None:
+    """Напоминает о просроченных более N минут задачах."""
+    border = datetime.now(DEFAULT_TIMEZONE) - timedelta(minutes=OVERDUE_INTERVAL_MIN)
+    logging.info("⚠️  Проверка просроченных задач с дедлайном до %s", border.isoformat())
 
-    with Session() as s:
-        rows = s.execute(text("""
+    async with SessionFactory() as session:
+        events = await _fetch_events(session, """
             SELECT id, description, assignee_id, chat_id, remind_at
-            FROM events
-            WHERE status = 'active'
-              AND remind_at IS NOT NULL
-              AND remind_at < :now - interval '1 hour'
-        """), {"now": now}).all()
+              FROM events
+             WHERE status = 'active'
+               AND remind_at IS NOT NULL
+               AND remind_at < :border
+        """, {"border": border})
 
-        for r in rows:
+        if not events:
+            return
+
+        for ev in events:
             try:
-                kb = build_keyboard(r.id)
-                mention = build_mention(r.assignee_id)
-                text_msg = (
-                    f"⚠️ Задача просрочена более часа: <b>{r.description}</b>\n"
-                    f"{mention}\n"
-                    f"Дедлайн был: {r.remind_at.strftime('%d.%m %H:%M UTC')}"
-                )
-
-                await bot.send_message(
-                    chat_id=r.chat_id,
-                    text=text_msg,
+                await BOT.send_message(
+                    chat_id=ev["chat_id"],
+                    text=(
+                        f"⚠️ Задача просрочена: <b>{ev['description']}</b>\n"
+                        f"{mention(ev['assignee_id'])}\n"
+                        f"Дедлайн был: {ev['remind_at'].astimezone(DEFAULT_TIMEZONE):%d.%m %H:%M МСК}"
+                    ),
                     parse_mode="HTML",
-                    reply_markup=kb
+                    reply_markup=build_keyboard(ev["id"]),
                 )
-                logging.info(f"Отправлено напоминание о просрочке #{r.id}")
-
-                # Статус не меняем — только напоминание!
-
+                logging.info("Просрочка #%s напомнена.", ev["id"])
             except Exception as e:
-                logging.error(f"Ошибка отправки просроченного напоминания #{r.id}: {e}")
+                logging.error("Ошибка напоминания просрочки #%s: %s", ev["id"], e)
 
-async def shutdown(scheduler):
-    """Очищает ресурсы и завершает работу при SIGTERM/SIGINT."""
-    logging.info("Остановка планировщика и закрытие бота...")
+# ────────────── ГРЕЙСФУЛ-ШАТДАУН ──────────────
+
+async def _graceful_shutdown(
+    scheduler: AsyncIOScheduler,
+    stop_event: asyncio.Event,
+) -> None:
+    """Останавливаем планировщик, Telegram-бот и соединения с БД."""
+    logging.info("⏳ Завершаем работу…")
     scheduler.shutdown(wait=False)
-    await bot.session.close()
-    logging.info("Scheduler завершён. Bot session закрыта.")
-    loop = asyncio.get_running_loop()
-    loop.stop()
+    await BOT.session.close()
+    await ENGINE.dispose()
+    stop_event.set()
+    logging.info("🛑 Планировщик остановлен, соединения закрыты.")
 
-def main():
-    loop = asyncio.get_event_loop()
-    scheduler = AsyncIOScheduler(event_loop=loop)
-    scheduler.add_job(remind_events, "interval", minutes=1)
-    scheduler.add_job(auto_remind_overdue_tasks, "interval", minutes=30)
+# ────────────── MAIN ──────────────
+
+async def main() -> None:
+    """Инициализация и запуск планировщика."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+
+    scheduler = AsyncIOScheduler(timezone=DEFAULT_TIMEZONE)
+    scheduler.add_job(remind_events, trigger="interval", seconds=CHECK_INTERVAL_SEC)
+    scheduler.add_job(remind_overdue, trigger="interval", minutes=OVERDUE_INTERVAL_MIN)
     scheduler.start()
-    logging.info("Scheduler успешно запущен. Готов к работе!")
+    logging.info("✅ Scheduler запущен (%s сек)", CHECK_INTERVAL_SEC)
 
-    # Graceful shutdown
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, lambda: asyncio.create_task(shutdown(scheduler)))
+        loop.add_signal_handler(
+            sig,
+            lambda s=sig: asyncio.create_task(_graceful_shutdown(scheduler, stop_event)),
+        )
 
-    try:
-        loop.run_forever()
-    finally:
-        loop.close()
-        logging.info("Event loop закрыт.")
+    await stop_event.wait()
 
 if __name__ == "__main__":
-    main()
+    try:
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        pass

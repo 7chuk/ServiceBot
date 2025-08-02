@@ -1,79 +1,250 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+services/task_manager/main.py
+
+Фоновая служба обработки событий-поручений MOSCOS.
+
+Ключевые фичи:
+- Универсальный логгер через core.logger.setup_logger
+- Pydantic 2.x для валидации входящих событий
+- Ретраи при сбоях БД, DLQ для некорректных сообщений
+- Гибкий парсинг дат (ISO, DD.MM.YYYY HH:MM)
+- Автоматическое создание Kafka-топика
+- CamelCase-нейминг
+- Батч-коммиты + graceful shutdown без потери оффсетов
+
+© MOSCOS, 2025
+"""
+
+from __future__ import annotations
+
 import json
-import logging
-import re
+import os
+import signal
+import time
+from contextlib import contextmanager
 from datetime import datetime
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker
-from confluent_kafka import Consumer
+from typing import Generator, Optional
+
+from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
+from confluent_kafka.admin import AdminClient, NewTopic
+from pydantic import BaseModel, Field, ValidationError, field_validator
+from sqlalchemy import JSON, TIMESTAMP, create_engine, func
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.orm import (
+    Mapped,
+    Session as SASession,
+    declarative_base,
+    mapped_column,
+    sessionmaker,
+)
+
 from core.config import cfg
+from core.logger import setup_logger
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-conf = cfg()
-engine = create_engine(conf["db_url"], future=True)
-Session = sessionmaker(engine, expire_on_commit=False)
+# ---------------------------------------------------------------------------
+# Константы / конфигурация
+# ---------------------------------------------------------------------------
+appCfg = cfg()
+log = setup_logger(__name__)
 
-consumer = Consumer({
-    "bootstrap.servers": conf["kafka"]["brokers"],
-    "group.id": "task_manager",
-    "auto.offset.reset": "earliest",
-})
-consumer.subscribe([conf["kafka"]["topics"]["tasks"]])
+KAFKA_BROKERS: str = ",".join(appCfg.kafka.brokers)
+TASKS_TOPIC: str = appCfg.kafka.topics.tasks
+DLQ_TOPIC: Optional[str] = (
+    f"{appCfg.kafka.topics.events}.dlq" if os.getenv("ENABLE_DLQ", "1") == "1" else None
+)
 
-RUNNING = True
+BATCH_SIZE: int = int(os.getenv("TASK_MANAGER_BATCH", 100))
+COMMIT_INTERVAL_S: float = float(os.getenv("TASK_MANAGER_COMMIT_INTERVAL", 5))
 
-def parse_datetime(dt_str):
-    if not dt_str:
-        return None
-    if dt_str.endswith("Z"):
-        dt_str = dt_str[:-1]
-        if not re.search(r"[+-]\d{2}:\d{2}$", dt_str):
-            dt_str += "+00:00"
-    return datetime.fromisoformat(dt_str)
+# ---------------------------------------------------------------------------
+# Автоматическое создание топика, если его нет
+# ---------------------------------------------------------------------------
+def ensureTopicExists(topic: str, num_partitions: int = 3, replication: int = 1) -> None:
+    admin = AdminClient({"bootstrap.servers": KAFKA_BROKERS})
+    md = admin.list_topics(timeout=5)
+    if topic in md.topics:
+        return
+    log.warning("Kafka‑топик «%s» не найден – создаём…", topic)
+    fs = admin.create_topics([NewTopic(topic, num_partitions, replication)])
+    try:
+        fs[topic].result()
+        log.info("Kafka‑топик «%s» создан.", topic)
+    except KafkaException as exc:
+        if exc.args[0].code() == KafkaError.TOPIC_ALREADY_EXISTS:
+            return
+        log.error("Не удалось создать топик «%s»: %s", topic, exc)
 
+# ---------------------------------------------------------------------------
+# SQLAlchemy — модель + подключение
+# ---------------------------------------------------------------------------
+Base = declarative_base()
 
-def save_event(event: dict):
-    with Session() as s:
+class Event(Base):
+    __tablename__ = "events"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    type: Mapped[str] = mapped_column(nullable=False)
+    created_by: Mapped[int] = mapped_column(nullable=False)
+    assignee_id: Mapped[Optional[int]]
+    chat_id: Mapped[int] = mapped_column(nullable=False, index=True)
+    description: Mapped[str] = mapped_column(nullable=False)
+    context: Mapped[Optional[dict]] = mapped_column(JSON)
+    event_time: Mapped[Optional[datetime]] = mapped_column(TIMESTAMP(timezone=True))
+    remind_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMP(timezone=True))
+    status: Mapped[str] = mapped_column(nullable=False, default="active")
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
+
+engine = create_engine(appCfg.db.sync_url, future=True, pool_pre_ping=True)
+SessionMaker = sessionmaker(engine, expire_on_commit=False)
+Base.metadata.create_all(engine, checkfirst=True)
+
+# ---------------------------------------------------------------------------
+# Pydantic‑схема
+# ---------------------------------------------------------------------------
+class EventIn(BaseModel):
+    type: str = Field(default="note")
+    description: str
+    chat_id: int
+    created_by: int
+    assignee_id: Optional[int] = None
+    context: Optional[dict] = None
+    event_time: Optional[datetime] = None
+    remind_at: Optional[datetime] = None
+    status: str = Field(default="active")
+
+    @field_validator("event_time", "remind_at", mode="before")
+    @classmethod
+    def parseDatetime(cls, value):
+        if value in (None, "", 0):
+            return None
+        if isinstance(value, datetime):
+            return value
+        value = str(value).strip().replace("Z", "+00:00").replace("+00:00Z", "+00:00")
         try:
-            q = text("""
-            INSERT INTO events (
-                type, created_by, assignee_id, chat_id, description,
-                context, event_time, remind_at, status
-            )
-            VALUES (
-                :type, :created_by, :assignee_id, :chat_id, :description,
-                :context, :event_time, :remind_at, :status
-            )
-            """)
-            s.execute(q, {
-                "type": event.get("type", "note"),
-                "created_by": event.get("created_by"),
-                "assignee_id": event.get("assignee_id"),
-                "chat_id": event.get("chat_id"),
-                "description": event.get("description"),
-                "context": json.dumps(event.get("context")) if event.get("context") else None,
-                "event_time": parse_datetime(event.get("event_time")),
-                "remind_at": parse_datetime(event.get("remind_at")),
-                "status": event.get("status", "active")
-            })
-            s.commit()
-            logging.info("Событие сохранено: %s | %s", event.get("type"), event.get("description"))
-        except Exception as e:
-            logging.error("Ошибка при сохранении события: %s", e)
+            return datetime.fromisoformat(value)
+        except ValueError:
+            pass
+        for fmt in ("%d.%m.%Y %H:%M", "%d.%m.%Y"):
+            try:
+                return datetime.strptime(value, fmt)
+            except ValueError:
+                continue
+        raise ValueError(f"Unsupported datetime format: {value}")
 
-def main():
-    logging.info("Task Manager запущен. Ожидание событий...")
-    while RUNNING:
-        msg = consumer.poll(1.0)
-        if not msg or msg.error():
-            continue
+# ---------------------------------------------------------------------------
+# Помощники
+# ---------------------------------------------------------------------------
+@contextmanager
+def sessionScope() -> Generator[SASession, None, None]:
+    session: SASession = SessionMaker()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+def persistEvent(evt: EventIn) -> None:
+    model = Event(**evt.model_dump())
+    delay = 1.0
+    for attempt in range(5):
         try:
-            event = json.loads(msg.value())
-            logging.info("Получено событие из Kafka: %s", event)
-            save_event(event)
-        except Exception as e:
-            logging.error("Ошибка при обработке события: %s", e)
-    consumer.close()
-    logging.info("Task Manager завершил работу.")
+            with sessionScope() as s:
+                s.add(model)
+            log.debug("Событие сохранено: %s | %s", evt.type, evt.description)
+            return
+        except OperationalError as err:
+            log.warning("БД недоступна (%s). Ретрай #%d через %.1fs", err, attempt + 1, delay)
+            time.sleep(delay)
+            delay *= 2
+    log.error("Не удалось сохранить событие после повторов.")
+
+def makeProducer() -> Optional[Producer]:
+    return Producer({"bootstrap.servers": KAFKA_BROKERS}) if DLQ_TOPIC else None
+
+def sendToDlq(prod: Optional[Producer], raw: bytes, errMsg: str) -> None:
+    if not prod:
+        return
+    try:
+        prod.produce(DLQ_TOPIC, key="bad_event", value=json.dumps({"error": errMsg, "payload": raw.decode()}))
+        prod.flush()
+    except KafkaException as exc:
+        log.error("DLQ send error: %s", exc)
+
+# ---------------------------------------------------------------------------
+# Главный процесс
+# ---------------------------------------------------------------------------
+running: bool = True
+
+def shutdown(_sig, _frame):
+    global running
+    log.info("Получен сигнал остановки. Завершаем…")
+    running = False
+
+def main() -> None:
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+
+    ensureTopicExists(TASKS_TOPIC)
+
+    consumer = Consumer(
+        {
+            "bootstrap.servers": KAFKA_BROKERS,
+            "group.id": "task_manager",
+            "auto.offset.reset": "earliest",
+            "enable.auto.commit": False,
+        }
+    )
+    consumer.subscribe([TASKS_TOPIC])
+    producer = makeProducer()
+
+    log.info("Task Manager listening «%s»", TASKS_TOPIC)
+
+    buf: list[EventIn] = []
+    lastCommit = time.time()
+
+    try:
+        while running:
+            msg = consumer.poll(1.0)
+            if msg is None:
+                continue
+            if msg.error():
+                if msg.error().code() != KafkaError._PARTITION_EOF:
+                    log.error("Kafka error: %s", msg.error())
+                continue
+
+            rawVal = msg.value()
+            try:
+                buf.append(EventIn.model_validate_json(rawVal))
+            except (json.JSONDecodeError, ValidationError) as exc:
+                log.warning("Invalid message (DLQ): %s", exc)
+                sendToDlq(producer, rawVal, str(exc))
+
+            if buf and (len(buf) >= BATCH_SIZE or time.time() - lastCommit >= COMMIT_INTERVAL_S):
+                for ev in buf:
+                    persistEvent(ev)
+                buf.clear()
+                consumer.commit(asynchronous=False)
+                lastCommit = time.time()
+
+    finally:
+        if buf:
+            for ev in buf:
+                persistEvent(ev)
+            consumer.commit(asynchronous=False)
+        consumer.close()
+        if producer:
+            producer.flush()
+        log.info("Task Manager stopped gracefully.")
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

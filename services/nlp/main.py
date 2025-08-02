@@ -1,149 +1,222 @@
-import json
-import logging
-import signal
-from typing import Optional
+"""
+services/nlp/main.py  ·  v2.0.1
+────────────────────────────────
+ • async Kafka → OpenAI → Kafka
+ • pydantic‑2.x compatible   (regex → pattern)
+"""
 
-from confluent_kafka import Consumer, Producer
-import datetime as dt
+from __future__ import annotations
+
+import asyncio, json, logging, os, signal, sys
+from datetime import datetime, timezone
+from functools import partial
+from typing import Any, Optional
+
 import openai
-from httpx import Client as HttpxClient  # Исправлено здесь
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from aiokafka.errors import KafkaError
+from httpx import AsyncClient, HTTPError, TimeoutException
+from pydantic import BaseModel, Field, ValidationError
 
 from core.config import cfg
 
-# --- Логирование ---
+# ───────────────────── 1.  Config & logging ───────────────────── #
+
+conf = cfg()
+LLM_CONCURRENCY = int(os.getenv("NLP_LLM_CONCURRENCY", 4))
+LLM_RETRIES     = int(os.getenv("NLP_LLM_RETRIES", 3))
+LLM_BASE_DELAY  = float(os.getenv("NLP_LLM_BASE_DELAY", 2.0))
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s"
+    format="%(asctime)s.%(msecs)03d [nlp‑svc] %(levelname)8s — %(message)s",
+    datefmt="%Y‑%m‑%d %H:%M:%S",
+    handlers=[logging.StreamHandler(sys.stdout)],
 )
-conf = cfg()
+log = logging.getLogger("nlp‑svc")
 
-# Корректная инициализация OpenAI клиента (фикс!)
-client = openai.OpenAI(
-    api_key=conf["openai"]["key"],
-    http_client=HttpxClient(proxies=None)
+openai_client = openai.AsyncOpenAI(
+    api_key=conf.openai.key,
+    http_client=AsyncClient(timeout=30.0),
 )
 
-# --- Kafka ---
-consumer = Consumer({
-    "bootstrap.servers": conf["kafka"]["brokers"],
-    "group.id": "nlp",
-    "auto.offset.reset": "earliest",
-})
-consumer.subscribe([conf["kafka"]["topics"]["raw"]])
-producer = Producer({"bootstrap.servers": conf["kafka"]["brokers"]})
+# ───────────────────── 2.  Pydantic model ────────────────────── #
 
-RUNNING = True
+class Event(BaseModel):
+    type: str = Field(
+        pattern="^(task|reminder|note|meeting|deadline|discussion|followup)$"
+    )
+    description: str
+    assignee_name: Optional[str] = None
+    assignee_id:   Optional[int] = None
+    complexity:    Optional[str] = Field(
+        default=None,
+        pattern="^(trivial|normal|complex|critical)$"
+    )
+    auto_interval_h: Optional[int] = None
+    event_time:      Optional[str] = None
+    remind_at:       Optional[str] = None
+    context:         Optional[dict[str, Any]] = None
 
+    # метаданные, добавляемые сервисом
+    chat_id:   Optional[int] = None
+    created_by: Optional[int] = None
 
-def make_prompt() -> str:
-    current_time = dt.datetime.now(dt.UTC).replace(tzinfo=None).isoformat(timespec='seconds') + '+00:00'
-    return f"""
-Ты — AI-ассистент MOSCOS.
-Текущее время (UTC): {current_time}Z.
+# ───────────────────── 3.  Prompt helpers ────────────────────── #
 
-Для любого сообщения выдели событие и верни JSON:
-{{
-    "type": "task|reminder|note|meeting|deadline|discussion|followup",
-    "description": str,
-    "assignee_name": str|null,
-    "assignee_id": int|null,
-    "complexity": "trivial|normal|complex|critical"|null,
-    "auto_interval_h": int|null,
-    "event_time": str|null,
-    "remind_at": str|null,
-    "context": dict|null
-}}
+def build_prompt() -> str:
+    now_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return (
+        "Ты — AI‑ассистент MOSCOS.\n"
+        f"Текущее время (UTC): {now_utc}Z.\n\n"
+        "Для любого входного сообщения выдели событие и верни STRICT‑JSON:\n"
+        "{\n"
+        '  "type": "task|reminder|note|meeting|deadline|discussion|followup",\n'
+        '  "description": str,\n'
+        '  "assignee_name": str|null,\n'
+        '  "assignee_id": int|null,\n'
+        '  "complexity": "trivial|normal|complex|critical"|null,\n'
+        '  "auto_interval_h": int|null,\n'
+        '  "event_time": str|null,\n'
+        '  "remind_at": str|null,\n'
+        '  "context": dict|null\n'
+        "}\n\n"
+        "Если сообщение не содержит задачи/напоминания — верни **null**."
+    )
 
-Если сообщение не содержит задачи/напоминания — верни null.
-"""
+# ───────────────────── 4.  OpenAI wrapper (retry) ────────────── #
 
+async def _ask_llm(prompt: str, text: str) -> Optional[str]:
+    delay = LLM_BASE_DELAY
+    for attempt in range(1, LLM_RETRIES + 1):
+        try:
+            resp = await openai_client.chat.completions.create(
+                model=conf.openai.model,
+                temperature=0.2,
+                messages=[
+                    {"role": "system", "content": prompt},
+                    {"role": "user",   "content": text},
+                ],
+            )
+            return resp.choices[0].message.content.strip()
+        except (openai.RateLimitError, TimeoutException, HTTPError) as e:
+            log.warning("OpenAI %s/%s: %s → wait %.1fs",
+                        attempt, LLM_RETRIES, e.__class__.__name__, delay)
+            if attempt == LLM_RETRIES:
+                break
+            await asyncio.sleep(delay)
+            delay *= 2
+        except Exception as fatal:
+            log.error("OpenAI fatal: %s", fatal)
+            break
+    return None
 
-def parse_event(text: str) -> Optional[dict]:
+async def extract_event(text: str) -> Optional[dict[str, Any]]:
+    resp = await _ask_llm(build_prompt(), text)
+    if not resp or resp.lower() in {"null", "none", ""}:
+        return None
     try:
-        rsp = client.chat.completions.create(
-            model=conf['openai']['model'],
-            temperature=0.2,
-            messages=[
-                {"role": "system", "content": make_prompt()},
-                {"role": "user", "content": text},
-            ],
-        )
-        result = rsp.choices[0].message.content.strip()
-        logging.info(f"LLM raw: {result}")
-
-        if result.lower() in ["null", "none", ""]:
-            return None
-
-        event = json.loads(result)
-
-        if not isinstance(event, dict):
-            logging.warning("LLM вернул не dict, а: %s", type(event))
-            return None
-
-        for key in [
-            "type", "description", "assignee_name", "assignee_id",
-            "complexity", "auto_interval_h", "event_time", "remind_at", "context"
-        ]:
-            event.setdefault(key, None)
-
-        logging.info("Parsed event: %s", event)
-        return event
-
-    except Exception as e:
-        logging.error("LLM parse failed for text [%s]: %s", text, e, exc_info=True)
+        return json.loads(resp)
+    except json.JSONDecodeError:
+        log.warning("LLM returned non‑JSON: %s…", resp[:120])
         return None
 
+# ───────────────────── 5.  Message processing ────────────────── #
 
-def enrich_event(event: dict, src: dict) -> dict:
-    event["chat_id"] = src.get("chat_id")
-    event["created_by"] = src.get("from_id")
-    return event
+async def handle_message(src: dict[str, Any],
+                         producer: AIOKafkaProducer,
+                         sem: asyncio.Semaphore) -> bool:
+    async with sem:
+        text: str = src.get("text", "")
+        if not text:
+            return True
 
+        log.info("📥 %s", text)
+        raw = await extract_event(text)
+        if raw is None:
+            log.info("… событий не найдено")
+            return True
 
-def graceful_shutdown(*_):
-    global RUNNING
-    logging.info("Получен сигнал остановки. Завершаем работу...")
-    RUNNING = False
+        raw.update(chat_id=src.get("chat_id"),
+                   created_by=src.get("from_id"))
+        try:
+            event = Event.model_validate(raw)
+        except ValidationError as ve:
+            log.error("Event validation failed: %s", ve)
+            return True
 
+        payload = event.model_dump(mode="json")
+        try:
+            await producer.send_and_wait(
+                topic=conf.kafka.topics.tasks,
+                value=json.dumps(payload).encode(),
+            )
+            log.info("📤 → Kafka tasks: %s", payload)
+            return True
+        except (KafkaError, Exception) as err:
+            log.error("Kafka send failed: %s", err)
+            return False
 
-def main():
-    logging.info("Запуск NLP-сервиса...")
+# ───────────────────── 6.  Main loop ─────────────────────────── #
 
-    signal.signal(signal.SIGTERM, graceful_shutdown)
-    signal.signal(signal.SIGINT, graceful_shutdown)
+async def run():
+    consumer = AIOKafkaConsumer(
+        conf.kafka.topics.raw,
+        bootstrap_servers=conf.kafka.brokers,
+        group_id="nlp‑async",
+        enable_auto_commit=False,
+        auto_offset_reset="earliest",
+    )
+    producer = AIOKafkaProducer(bootstrap_servers=conf.kafka.brokers)
+
+    sem = asyncio.Semaphore(LLM_CONCURRENCY)
+    stop_evt = asyncio.Event()
+
+    def _stop(sig: signal.Signals, *_):
+        log.warning("Signal %s → shutdown", sig.name)
+        stop_evt.set()
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, partial(_stop, sig))
+
+    await consumer.start()
+    await producer.start()
+    log.info("NLP‑svc started. Concurrency=%d", LLM_CONCURRENCY)
 
     try:
-        while RUNNING:
-            msg = consumer.poll(1.0)
-            if not msg or msg.error():
+        while not stop_evt.is_set():
+            batches = await consumer.getmany(timeout_ms=1_000, max_records=100)
+            if not batches:
                 continue
-            try:
-                src = json.loads(msg.value())
-                text = src.get("text", "")
-                logging.info(f"Received from chat: {text}")
 
-                event = parse_event(text)
-                if not event:
-                    logging.info("Не найдено событий в тексте.")
-                    continue
+            tasks: list[asyncio.Task[bool]] = []
+            for _tp, recs in batches.items():
+                for rec in recs:
+                    try:
+                        src = json.loads(rec.value.decode())
+                    except Exception as e:
+                        log.error("Bad JSON from Kafka: %s", e)
+                        continue
+                    tasks.append(asyncio.create_task(handle_message(src, producer, sem)))
 
-                event = enrich_event(event, src)
-                producer.produce(
-                    conf["kafka"]["topics"]["tasks"],
-                    json.dumps(event, ensure_ascii=False).encode("utf-8"),
-                )
-                producer.flush()
-                logging.info(f"Event отправлен в Kafka: {event}")
+            if not tasks:
+                continue
 
-            except Exception as e:
-                logging.error("Ошибка основного цикла NLP: %s", e, exc_info=True)
-
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            if all(isinstance(r, bool) and r for r in results):
+                await consumer.commit()
     finally:
-        logging.info("NLP сервис завершает работу.")
-        producer.flush()
-        consumer.close()
-        logging.info("Все соединения закрыты.")
+        log.info("Closing clients…")
+        await producer.stop()
+        await consumer.stop()
+        await openai_client.aclose()
+        log.info("Shutdown complete.")
 
+# ───────────────────── 7.  Entry point ───────────────────────── #
 
 if __name__ == "__main__":
-    main()
+    try:
+        asyncio.run(run())
+    except RuntimeError as err:
+        log.error(err)
