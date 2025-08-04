@@ -31,6 +31,7 @@ task_manager — Микросервис записи и обработки за�
 scheduler — Микросервис напоминаний: рассылает уведомления о дедлайнах, просрочках, завершении.
 bridge — Сервис интеграции с MySQL-CRM: принимает события из Kafka и обновляет статусы задач (не запускается в `docker-compose` по умолчанию).
 
+
 Взаимодействие между сервисами реализовано через Kafka.
 
 ## Структура проекта
@@ -41,27 +42,30 @@ MOSCOS service bot
 │   ├── init.sql
 │   ├── init_events.sql
 │   ├── upgrade_events.sql
-│   ├── upgrade_personal.sql
-│   └── dump.sql
+│   └── upgrade_personal.sql   
 │
 ├── services
 │   ├── bot
-│   │   ├── config.py
 │   │   ├── Dockerfile
 │   │   ├── main.py
 │   │   └── requirements.txt
 │   ├── nlp
-│   │   ├── config.py
+│   │   ├── Dockerfile
+│   │   ├── main.py
+│   │   └── requirements.txt
+│   ├── task_manager
 │   │   ├── Dockerfile
 │   │   ├── main.py
 │   │   └── requirements.txt
 │   ├── scheduler
-│   │   ├── config.py
 │   │   ├── Dockerfile
 │   │   ├── main.py
 │   │   └── requirements.txt
-│   └── task_manager
-│       ├── config.py
+│   ├── task_manager
+│   │   ├── Dockerfile
+│   │   ├── main.py
+│   │   └── requirements.txt
+│   └── bridge
 │       ├── Dockerfile
 │       ├── main.py
 │       └── requirements.txt
