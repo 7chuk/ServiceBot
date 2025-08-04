@@ -35,16 +35,6 @@ services:
     ports:
       - "9092:9092"
 
-  init_chats:
-    build:
-      context: .
-      dockerfile: services/init_chats/Dockerfile
-    env_file: .env
-    depends_on:
-      postgres:
-        condition: service_healthy
-    restart: "no"
-
   bot:
     build:
       context: .
@@ -104,6 +94,17 @@ services:
       init_chats:
         condition: service_completed_successfully
     restart: unless-stopped
+
+  init_chats:
+    build:
+      context: .
+      dockerfile: services/init_chats/Dockerfile
+    env_file: .env
+    working_dir: /app/services/init_chats
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
 
 volumes:
   db-data:
