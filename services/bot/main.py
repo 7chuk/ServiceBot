@@ -415,6 +415,23 @@ async def cmd_start(m: Message):
 async def cmd_help(m: Message):
     await m.reply(HELP_TEXT, parse_mode="HTML")
 
+@ROUTER.message(Command("init_chats"))
+async def cmd_init_chats(m: Message):
+    """Админ-команда: проверить и инициализировать все уникальные чаты (ручной тест)"""
+    # Проверка: есть ли уже запись о чате в БД
+    chat_id = m.chat.id
+    async with db() as s:
+        res = await s.execute(sql("SELECT id FROM chats WHERE id=:id"), {"id": chat_id})
+        exists = res.scalar()
+        if exists:
+            await m.reply(f"Чат {chat_id} уже инициализирован.")
+        else:
+            await s.execute(sql("INSERT INTO chats (id, type, title) VALUES (:id, :type, :title)"),
+                            {"id": chat_id, "type": m.chat.type, "title": m.chat.title})
+            await s.commit()
+            await m.reply(f"Чат {chat_id} успешно инициализирован.")
+
+
 @ROUTER.message(Command("memdebug"))
 async def cmd_memdebug(m: Message):
     ctx = last_messages(m.from_user.id)

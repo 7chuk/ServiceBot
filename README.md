@@ -1,6 +1,6 @@
 # MOSCOS service bot 🐙
 
-Версия: **1.3** *(2025-07-27)*
+Версия: **1.4.0** *(2025-08-04)*
 
 ## Описание проекта
 
@@ -29,6 +29,8 @@ bot — Телеграм-бот: интерфейс общения, команд
 nlp — Микросервис анализа текста (OpenAI): распознаёт задачи, дедлайны, исполнителей, превращает речь в структурированные события.
 task_manager — Микросервис записи и обработки задач: сохраняет события в БД, фиксирует статус.
 scheduler — Микросервис напоминаний: рассылает уведомления о дедлайнах, просрочках, завершении.
+bridge — Сервис интеграции с MySQL-CRM: принимает события из Kafka и обновляет статусы задач (не запускается в `docker-compose` по умолчанию).
+
 
 Взаимодействие между сервисами реализовано через Kafka.
 
@@ -36,37 +38,50 @@ scheduler — Микросервис напоминаний: рассылает 
 
 ```text
 MOSCOS service bot
+├── core
+│   ├── __init__.py
+│   ├── config.py
+│   ├── constants.py
+│   ├── logger.py
+│   └── topics.py
+│
 ├── database
 │   ├── init.sql
 │   ├── init_events.sql
 │   ├── upgrade_events.sql
-│   ├── upgrade_personal.sql
-│   └── dump.sql
+│   └── upgrade_personal.sql
 │
 ├── services
 │   ├── bot
-│   │   ├── config.py
 │   │   ├── Dockerfile
 │   │   ├── main.py
 │   │   └── requirements.txt
 │   ├── nlp
-│   │   ├── config.py
 │   │   ├── Dockerfile
 │   │   ├── main.py
 │   │   └── requirements.txt
 │   ├── scheduler
-│   │   ├── config.py
 │   │   ├── Dockerfile
 │   │   ├── main.py
 │   │   └── requirements.txt
-│   └── task_manager
-│       ├── config.py
+│   ├── task_manager
+│   │   ├── Dockerfile
+│   │   ├── main.py
+│   │   └── requirements.txt
+│   └── bridge
 │       ├── Dockerfile
 │       ├── main.py
 │       └── requirements.txt
 │
+├── tests
+│   ├── test_bot_commands.py
+│   ├── test_functions.py
+│   └── test_kafka_integration.py
+│
+├── bootstrap_moscos_service_bot.py
 ├── docker-compose.yml
-└── .env
+├── requirements-dev.txt
+└── .env.example
 ```
 
 ## Быстрый старт
@@ -90,30 +105,76 @@ docker compose up --build -d
 
 ## Переменные окружения
 
-Перед запуском необходимо задать в файле `.env` следующие переменные:
+Перед запуском создайте файл `.env` и заполните необходимые параметры.
+Ниже перечислены переменные и указано, обязательны ли они:
 
-* `TELEGRAM_TOKEN` — токен Telegram-бота;
-* `KAFKA_BROKERS` — адреса брокеров Kafka;
-* `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` — параметры доступа к PostgreSQL;
-* `OPENAI_API_KEY` — ключ API для OpenAI.
+### Telegram
+* `TELEGRAM_TOKEN` — токен бота (**обязательная**);
+* `TELEGRAM_MAIN_CHAT_ID` — ID чата для системных сообщений (опционально).
+
+### Kafka
+* `KAFKA_BROKERS` — адреса брокеров (**обязательная**);
+* `KAFKA_TOPICS_RAW` — топик сырых сообщений (опционально, по умолчанию `moscos.raw`);
+* `KAFKA_TOPICS_TASKS` — топик задач (опционально, по умолчанию `moscos.tasks`);
+* `KAFKA_TOPICS_EVENTS` — топик событий (опционально, по умолчанию `moscos.events`);
+* `KAFKA_TOPICS_SCHEMA` — топик обмена схемами (опционально).
+
+### PostgreSQL
+* `POSTGRES_DB` — имя базы данных (**обязательная**);
+* `POSTGRES_USER` — пользователь БД (**обязательная**);
+* `POSTGRES_PASSWORD` — пароль пользователя (**обязательная**).
+
+### LLM / OpenAI
+* `OPENAI_API_KEY` — ключ API (**обязательная**);
+* `OPENAI_MODEL` — используемая модель (опционально, по умолчанию `gpt-4o-mini`);
+* `BOT_MEMORY_LENGTH` — глубина памяти бота, количество сообщений для контекста (опционально, по умолчанию `20`).
+
+### MySQL мост (опционально)
+Переменные нужны только при использовании мостового сервиса с MySQL:
+
+* `SEMCHUK_MYSQL_ROOT_PASSWORD` — пароль суперпользователя;
+* `SEMCHUK_MYSQL_DATABASE` — имя базы данных;
+* `SEMCHUK_MYSQL_USER` — пользователь базы;
+* `SEMCHUK_MYSQL_PASSWORD` — пароль пользователя.
 
 Пример заполнения доступен в файле `.env.example`.
 
-## Running tests
+## Сервис bridge (интеграция с MySQL)
 
-Install development dependencies and execute the test suite with `pytest`:
+Сервис `bridge` передаёт события из Kafka в существующую MySQL‑CRM и синхронизирует статусы задач.
+По умолчанию он **не включён** в `docker-compose` и запускается вручную.
+
+Необходимые переменные окружения MySQL:
+
+* `MYSQL_HOST`
+* `MYSQL_PORT`
+* `MYSQL_USER`
+* `MYSQL_PASSWORD`
+* `MYSQL_DB`
+
+Запуск из корня проекта:
 
 ```bash
-pip install -r services/bot/requirements.txt \
-    -r services/nlp/requirements.txt \
-    -r services/scheduler/requirements.txt \
-    -r services/task_manager/requirements.txt \
-    pytest
-pytest
+pip install -r services/bridge/requirements.txt
+python services/bridge/main.py
+```
+
+## Running tests
+
+Install development dependencies and run the test suite:
+
+```bash
+pip install -r requirements-dev.txt && pytest
 ```
 ## Лог изменений
 
-### Версия 1.3 (текущая)
+### Версия 1.4
+
+* Добавлены новые функции бота и команды.
+* Обновлён модуль NLP до версии v2.0.1.
+* Улучшена глубокая память и логирование запуска сервисов.
+
+### Версия 1.3
 
 * Удалена поддержка MySQL, сервис schema_service удалён.
 * Обновлена структура БД: добавлены таблицы `context` и новая таблица `tasks`.
