@@ -29,6 +29,7 @@ bot — Телеграм-бот: интерфейс общения, команд
 nlp — Микросервис анализа текста (OpenAI): распознаёт задачи, дедлайны, исполнителей, превращает речь в структурированные события.
 task_manager — Микросервис записи и обработки задач: сохраняет события в БД, фиксирует статус.
 scheduler — Микросервис напоминаний: рассылает уведомления о дедлайнах, просрочках, завершении.
+bridge (опционально) — сервис Kafka → MySQL: синхронизирует события с брокера в внешнюю БД.
 
 Взаимодействие между сервисами реализовано через Kafka.
 
@@ -45,22 +46,22 @@ MOSCOS service bot
 │
 ├── services
 │   ├── bot
-│   │   ├── config.py
 │   │   ├── Dockerfile
 │   │   ├── main.py
 │   │   └── requirements.txt
 │   ├── nlp
-│   │   ├── config.py
+│   │   ├── Dockerfile
+│   │   ├── main.py
+│   │   └── requirements.txt
+│   ├── task_manager
 │   │   ├── Dockerfile
 │   │   ├── main.py
 │   │   └── requirements.txt
 │   ├── scheduler
-│   │   ├── config.py
 │   │   ├── Dockerfile
 │   │   ├── main.py
 │   │   └── requirements.txt
-│   └── task_manager
-│       ├── config.py
+│   └── bridge
 │       ├── Dockerfile
 │       ├── main.py
 │       └── requirements.txt
