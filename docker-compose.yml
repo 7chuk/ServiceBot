@@ -46,8 +46,6 @@ services:
         condition: service_started
       postgres:
         condition: service_healthy
-      init_chats:
-        condition: service_completed_successfully
     restart: unless-stopped
 
   nlp:
@@ -61,8 +59,6 @@ services:
         condition: service_started
       postgres:
         condition: service_healthy
-      init_chats:
-        condition: service_completed_successfully
     restart: unless-stopped
 
   task_manager:
@@ -76,8 +72,6 @@ services:
         condition: service_started
       postgres:
         condition: service_healthy
-      init_chats:
-        condition: service_completed_successfully
     restart: unless-stopped
 
   scheduler:
@@ -91,8 +85,6 @@ services:
         condition: service_started
       postgres:
         condition: service_healthy
-      init_chats:
-        condition: service_completed_successfully
     restart: unless-stopped
 
 volumes:
