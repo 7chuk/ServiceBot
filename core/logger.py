@@ -1,41 +1,28 @@
 # core/logger.py
-"""
-Мини‑обёртка над стандартным logging.
-
-• Функция `setup_logger(name)` возвращает именованный логгер и настраивает
-  формат только при первом вызове.
-• Также оставляем алиас `get_logger` — чтобы старый код не падал.
-"""
 
 import logging
+from logging.handlers import RotatingFileHandler
 import sys
-from typing import Final, Optional
 
-_LOG_FORMAT: Final = (
-    "%(asctime)s | %(levelname)-8s | %(name)s:%(lineno)d — %(message)s"
-)
-_DEFAULT_LEVEL: Final = logging.INFO
-_CONFIGURED = False
+def setup_logger(name: str, log_file: str = "app.log", level=logging.INFO):
+    """Настраивает логгер с выводом в файл и stdout."""
+    logger = logging.getLogger(name)
+    logger.setLevel(level)
 
+    # Проверяем, не добавлены ли уже обработчики
+    if not logger.handlers:
+        formatter = logging.Formatter(
+            fmt="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
 
-def _configure_root() -> None:
-    global _CONFIGURED
-    if _CONFIGURED:
-        return
-    handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(logging.Formatter(_LOG_FORMAT))
-    logging.basicConfig(
-        level=_DEFAULT_LEVEL,
-        handlers=[handler],
-        force=True,          # переопределяем предыдущее (если было)
-    )
-    _CONFIGURED = True
+        file_handler = RotatingFileHandler(log_file, maxBytes=5 * 1024 * 1024, backupCount=5)
+        file_handler.setFormatter(formatter)
 
+        stream_handler = logging.StreamHandler(sys.stdout)
+        stream_handler.setFormatter(formatter)
 
-def setup_logger(name: Optional[str] = None) -> logging.Logger:
-    _configure_root()
-    return logging.getLogger(name or "MOSCOS")
+        logger.addHandler(file_handler)
+        logger.addHandler(stream_handler)
 
-
-# устаревший алиас — но пусть будет, чтобы ничего не ломалось
-get_logger = setup_logger  # type: ignore
+    return logger
