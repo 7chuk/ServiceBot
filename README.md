@@ -91,12 +91,37 @@ docker compose up --build -d
 
 ## Переменные окружения
 
-Перед запуском необходимо задать в файле `.env` следующие переменные:
+Перед запуском создайте файл `.env` и заполните необходимые параметры.
+Ниже перечислены переменные и указано, обязательны ли они:
 
-* `TELEGRAM_TOKEN` — токен Telegram-бота;
-* `KAFKA_BROKERS` — адреса брокеров Kafka;
-* `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` — параметры доступа к PostgreSQL;
-* `OPENAI_API_KEY` — ключ API для OpenAI.
+### Telegram
+* `TELEGRAM_TOKEN` — токен бота (**обязательная**);
+* `TELEGRAM_MAIN_CHAT_ID` — ID чата для системных сообщений (опционально).
+
+### Kafka
+* `KAFKA_BROKERS` — адреса брокеров (**обязательная**);
+* `KAFKA_TOPICS_RAW` — топик сырых сообщений (опционально, по умолчанию `moscos.raw`);
+* `KAFKA_TOPICS_TASKS` — топик задач (опционально, по умолчанию `moscos.tasks`);
+* `KAFKA_TOPICS_EVENTS` — топик событий (опционально, по умолчанию `moscos.events`);
+* `KAFKA_TOPICS_SCHEMA` — топик обмена схемами (опционально).
+
+### PostgreSQL
+* `POSTGRES_DB` — имя базы данных (**обязательная**);
+* `POSTGRES_USER` — пользователь БД (**обязательная**);
+* `POSTGRES_PASSWORD` — пароль пользователя (**обязательная**).
+
+### LLM / OpenAI
+* `OPENAI_API_KEY` — ключ API (**обязательная**);
+* `OPENAI_MODEL` — используемая модель (опционально, по умолчанию `gpt-4o-mini`);
+* `BOT_MEMORY_LENGTH` — глубина памяти бота, количество сообщений для контекста (опционально, по умолчанию `20`).
+
+### MySQL мост (опционально)
+Переменные нужны только при использовании мостового сервиса с MySQL:
+
+* `SEMCHUK_MYSQL_ROOT_PASSWORD` — пароль суперпользователя;
+* `SEMCHUK_MYSQL_DATABASE` — имя базы данных;
+* `SEMCHUK_MYSQL_USER` — пользователь базы;
+* `SEMCHUK_MYSQL_PASSWORD` — пароль пользователя.
 
 Пример заполнения доступен в файле `.env.example`.
 
