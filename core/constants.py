@@ -6,7 +6,7 @@ import pytz
 DEFAULT_REGION = "RU"
 
 # Количество сообщений для глубинной памяти ИИ
-DEFAULT_MEMORY_LENGTH = 20
+DEFAULT_MEMORY_LENGTH = 100
 
 # Часовой пояс по умолчанию для всего проекта (Москва)
 DEFAULT_TIMEZONE = pytz.timezone("Europe/Moscow")

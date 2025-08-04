@@ -7,8 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
       - db-data:/var/lib/postgresql/data
-      - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql
-      - ./database/init_events.sql:/docker-entrypoint-initdb.d/init_events.sql
+      - ./database/schema_full.sql:/docker-entrypoint-initdb.d/schema_full.sql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
       interval: 10s
@@ -36,6 +35,16 @@ services:
     ports:
       - "9092:9092"
 
+  init_chats:
+    build:
+      context: .
+      dockerfile: services/init_chats/Dockerfile
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   bot:
     build:
       context: .
@@ -47,12 +56,9 @@ services:
         condition: service_started
       postgres:
         condition: service_healthy
+      init_chats:
+        condition: service_completed_successfully
     restart: unless-stopped
-    # Открой порты, если нужно отлаживать бот снаружи:
-    # ports:
-    #   - "8000:8000"
-    # Установить утилиты ping/nc для теста (см. ниже)
-    # command: tail -f /dev/null
 
   nlp:
     build:
@@ -65,6 +71,8 @@ services:
         condition: service_started
       postgres:
         condition: service_healthy
+      init_chats:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   task_manager:
@@ -78,6 +86,8 @@ services:
         condition: service_started
       postgres:
         condition: service_healthy
+      init_chats:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   scheduler:
@@ -91,6 +101,8 @@ services:
         condition: service_started
       postgres:
         condition: service_healthy
+      init_chats:
+        condition: service_completed_successfully
     restart: unless-stopped
 
 volumes:
