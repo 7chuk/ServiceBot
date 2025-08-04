@@ -101,15 +101,10 @@ docker compose up --build -d
 
 ## Running tests
 
-Install development dependencies and execute the test suite with `pytest`:
+Install development dependencies and run the test suite:
 
 ```bash
-pip install -r services/bot/requirements.txt \
-    -r services/nlp/requirements.txt \
-    -r services/scheduler/requirements.txt \
-    -r services/task_manager/requirements.txt \
-    pytest
-pytest
+pip install -r requirements-dev.txt && pytest
 ```
 ## Лог изменений
 
