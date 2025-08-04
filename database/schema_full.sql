@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS chats (
     id         BIGINT PRIMARY KEY,     -- Telegram chat_id
     title      TEXT,
-    profile    TEXT,                   -- специализация/отдел/проект ('бухгалтерия', 'ВОЛС', 'ИТ', ...)
+    profile    TEXT,                   -- специализация/отдел/проект
     created_at TIMESTAMPTZ DEFAULT now()
 );
 
@@ -116,6 +116,7 @@ CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
 CREATE INDEX IF NOT EXISTS idx_events_context ON events(context_id);
 
 -- ===================== ПРИМЕР ДОБАВЛЕНИЯ ЧАТОВ =========================
+
 
 INSERT INTO chats (id, title, profile) VALUES
   (1001661365884, 'Офис менеджеры', 'сервис'),
