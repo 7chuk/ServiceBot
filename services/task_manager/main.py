@@ -21,9 +21,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import time
-import re
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Generator, Optional
@@ -32,7 +32,7 @@ from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 from confluent_kafka.admin import AdminClient, NewTopic
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import JSON, TIMESTAMP, create_engine, func
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import (
     Mapped,
     Session as SASession,
@@ -124,31 +124,24 @@ class EventIn(BaseModel):
             return None
         if isinstance(value, datetime):
             return value
-
         value = str(value).strip()
         # Если строка заканчивается на 'Z', а ДО этого нет +00:00
         if value.endswith('Z'):
-            # Если уже есть таймзона (например, +03:00Z или +00:00Z), просто убираем Z
             value = value[:-1]
-            # Если не было вообще таймзоны (обычно просто Z), заменяем на +00:00
             if not re.search(r"[+-][0-9]{2}:[0-9]{2}$", value):
                 value = value + "+00:00"
-
         # Удаляем лишние дублирующиеся +00:00
-        value = re.sub(r'(\\+00:00){2,}$', '+00:00', value)
-
+        value = re.sub(r'(\+00:00){2,}$', '+00:00', value)
         try:
             return datetime.fromisoformat(value)
         except ValueError as e:
             log.warning("Datetime parse error: raw='%s', err=%s", value, e)
-
         for fmt in ("%d.%m.%Y %H:%M", "%d.%m.%Y"):
             try:
                 return datetime.strptime(value, fmt)
             except ValueError:
                 continue
         raise ValueError(f"Unsupported datetime format: {value}")
-
 
 # ---------------------------------------------------------------------------
 # Помощники
