@@ -38,11 +38,18 @@ bridge — Сервис интеграции с MySQL-CRM: принимает с
 
 ```text
 MOSCOS service bot
+├── core
+│   ├── __init__.py
+│   ├── config.py
+│   ├── constants.py
+│   ├── logger.py
+│   └── topics.py
+│
 ├── database
 │   ├── init.sql
 │   ├── init_events.sql
 │   ├── upgrade_events.sql
-│   └── upgrade_personal.sql   
+│   └── upgrade_personal.sql
 │
 ├── services
 │   ├── bot
@@ -50,10 +57,6 @@ MOSCOS service bot
 │   │   ├── main.py
 │   │   └── requirements.txt
 │   ├── nlp
-│   │   ├── Dockerfile
-│   │   ├── main.py
-│   │   └── requirements.txt
-│   ├── task_manager
 │   │   ├── Dockerfile
 │   │   ├── main.py
 │   │   └── requirements.txt
@@ -70,8 +73,15 @@ MOSCOS service bot
 │       ├── main.py
 │       └── requirements.txt
 │
+├── tests
+│   ├── test_bot_commands.py
+│   ├── test_functions.py
+│   └── test_kafka_integration.py
+│
+├── bootstrap_moscos_service_bot.py
 ├── docker-compose.yml
-└── .env
+├── requirements-dev.txt
+└── .env.example
 ```
 
 ## Быстрый старт
