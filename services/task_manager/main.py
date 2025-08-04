@@ -23,6 +23,7 @@ import json
 import os
 import signal
 import time
+import re
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Generator, Optional
@@ -119,21 +120,35 @@ class EventIn(BaseModel):
     @field_validator("event_time", "remind_at", mode="before")
     @classmethod
     def parseDatetime(cls, value):
-        if value in (None, "", 0):
+        if not value:
             return None
         if isinstance(value, datetime):
             return value
-        value = str(value).strip().replace("Z", "+00:00").replace("+00:00Z", "+00:00")
+
+        value = str(value).strip()
+        # Если строка заканчивается на 'Z', а ДО этого нет +00:00
+        if value.endswith('Z'):
+            # Если уже есть таймзона (например, +03:00Z или +00:00Z), просто убираем Z
+            value = value[:-1]
+            # Если не было вообще таймзоны (обычно просто Z), заменяем на +00:00
+            if not re.search(r"[+-][0-9]{2}:[0-9]{2}$", value):
+                value = value + "+00:00"
+
+        # Удаляем лишние дублирующиеся +00:00
+        value = re.sub(r'(\\+00:00){2,}$', '+00:00', value)
+
         try:
             return datetime.fromisoformat(value)
-        except ValueError:
-            pass
+        except ValueError as e:
+            log.warning("Datetime parse error: raw='%s', err=%s", value, e)
+
         for fmt in ("%d.%m.%Y %H:%M", "%d.%m.%Y"):
             try:
                 return datetime.strptime(value, fmt)
             except ValueError:
                 continue
         raise ValueError(f"Unsupported datetime format: {value}")
+
 
 # ---------------------------------------------------------------------------
 # Помощники

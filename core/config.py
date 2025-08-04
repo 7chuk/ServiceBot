@@ -1,15 +1,15 @@
-# core/config.py
-
 import os
 import logging
 from functools import lru_cache
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator
+
 from core.constants import (
     DEFAULT_KAFKA_TOPIC_RAW,
     DEFAULT_KAFKA_TOPIC_TASKS,
     DEFAULT_KAFKA_TOPIC_EVENTS,
     DEFAULT_OPENAI_MODEL,
+    DEFAULT_MEMORY_LENGTH,   # <--- теперь константа памяти здесь!
 )
 
 # Загрузка переменных окружения из файла .env
@@ -32,7 +32,6 @@ class KafkaConfig(BaseModel):
     brokers: list[str]
     topics: KafkaTopics
 
-    # Валидация брокеров (преобразование строки в список)
     @field_validator('brokers', mode='before')
     @classmethod
     def split_brokers(cls, v):
@@ -53,12 +52,10 @@ class DatabaseConfig(BaseModel):
     host: str = "postgres"
     port: int = 5432
 
-    # URL для синхронного подключения (psycopg2)
     @property
     def sync_url(self) -> str:
         return f"postgresql+psycopg2://{self.user}:{self.password}@{self.host}:{self.port}/{self.db}"
 
-    # URL для асинхронного подключения (asyncpg)
     @property
     def async_url(self) -> str:
         return f"postgresql+asyncpg://{self.user}:{self.password}@{self.host}:{self.port}/{self.db}"
@@ -68,8 +65,8 @@ class AppConfig(BaseModel):
     db: DatabaseConfig
     telegram: TelegramConfig
     openai: OpenAIConfig
+    memory_length: int = Field(default=DEFAULT_MEMORY_LENGTH)
 
-# Кеширование конфигурации
 @lru_cache
 def cfg() -> AppConfig:
     try:
@@ -97,6 +94,7 @@ def cfg() -> AppConfig:
                 key=os.environ["OPENAI_API_KEY"],
                 model=os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL),
             ),
+            memory_length=int(os.getenv("BOT_MEMORY_LENGTH", DEFAULT_MEMORY_LENGTH)),  # <-- теперь настраивается тут
         )
     except KeyError as e:
         missing_var = e.args[0]

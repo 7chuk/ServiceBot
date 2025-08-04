@@ -1,38 +1,44 @@
-# services/bot/main.py
 """
-Telegram‑бот MOSCOS:
-• фиксация и контроль задач;
-• автопарсинг поручений через OpenAI (GPT);
-• публикация событий в Kafka;
-• плановые сообщения по расписанию (APS Scheduler).
-© MOSCOS, 2025
+MOSCOS‑bot — «умная секретарша»: фиксирует задачи, напоминает, ведёт рейтинг,
+понимает русскую речь и /команды, не мешает общению. (версия с «глубинной памятью»)
+© MOSCOS 2025
 """
-
 from __future__ import annotations
 
+###############################################################################
+# 1. standard‑lib
+###############################################################################
 import asyncio
 import contextlib
 import json
 import logging
 import random
 import re
-import sys
+import dateparser
+import html
+import time
+import socket
+from collections import deque
 from contextlib import asynccontextmanager
-from datetime import datetime
-from typing import Any, Final, Optional
+from datetime import UTC, datetime, timedelta
+from typing import Final, Optional
 
+
+###############################################################################
+# 2. third‑party
+###############################################################################
 from aiogram import Bot, Dispatcher, F, Router, types
-from aiogram.enums import ParseMode, ChatAction
 from aiogram.client.default import DefaultBotProperties
-from aiogram.filters import CommandStart, Command, CommandObject
+from aiogram.enums import ChatAction, ParseMode
+from aiogram.filters import Command, CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiokafka import AIOKafkaProducer
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from httpx import AsyncClient, Timeout
 from openai import AsyncOpenAI
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
-from sqlalchemy import text
+from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import text as sql
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -40,538 +46,768 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+###############################################################################
+# 3. internal
+###############################################################################
 from core.config import cfg
 from core.constants import (
-    DEFAULT_KAFKA_TOPIC_RAW,
-    DEFAULT_KAFKA_TOPIC_TASKS,
+    DEFAULT_MEMORY_LENGTH,
     TASKS_PAGE_SIZE,
 )
 from core.logger import setup_logger
 
-# ───── Логгер ────────────────────────────────────────────────────────────────
 log = setup_logger("moscos.bot", "bot.log")
+log.info("====== Запуск MOSCOS‑bot (версия 1.6.0) ======")
 
-# ───── Конфиг ────────────────────────────────────────────────────────────────
+
+###############################################################################
+# ────────────────────────────  конфиг & клиенты  ────────────────────────────
+###############################################################################
+
+STOPWORDS = {
+    "добрый день", "спасибо", "ок", "окей", "хорошо", "понял", "поняла",
+    "свидетельство", "приложение", "реестр", "документ", "да", "нет", "ага",
+    "лол", "ку", "тест", "скопируй текст", "отправь скрин", "голосовое сообщение"
+}
+def is_chatter(text):
+    text = (text or "").lower().strip()
+    return text in STOPWORDS or len(text) < 7
+
+
+log = setup_logger("moscos.bot", "bot.log")
 CONF = cfg()
 
-# ───── Инициализация клиентов ────────────────────────────────────────────────
-BOT = Bot(
-    CONF.telegram.token,
-    default=DefaultBotProperties(parse_mode=ParseMode.MARKDOWN)
-)
-DP = Dispatcher()
-ROUTER = Router()
+BOT = Bot(CONF.telegram.token,
+          default=DefaultBotProperties(parse_mode=ParseMode.MARKDOWN))
+DP, ROUTER = Dispatcher(), Router()
 DP.include_router(ROUTER)
 
-HTTPX_CLIENT = AsyncClient(timeout=Timeout(30.0), proxies=None)
-OPENAI_CLIENT = AsyncOpenAI(api_key=CONF.openai.key, http_client=HTTPX_CLIENT)
+HTTPX  = AsyncClient(timeout=Timeout(20))
+OPENAI = AsyncOpenAI(api_key=CONF.openai.key, http_client=HTTPX)
 
 ENGINE: AsyncEngine = create_async_engine(CONF.db.async_url, pool_pre_ping=True)
-SessionFactory = async_sessionmaker(ENGINE, expire_on_commit=False)
-
+SessionMaker = async_sessionmaker(ENGINE, expire_on_commit=False)
 
 @asynccontextmanager
-async def db_session() -> AsyncSession:
-    async with SessionFactory() as session:
-        yield session
+async def db() -> AsyncSession:
+    async with SessionMaker() as s:
+        yield s
 
-
-KAFKA_PRODUCER: Optional[AIOKafkaProducer] = None
-
-
-async def get_producer() -> AIOKafkaProducer:
-    """Гарантирует, что продюсер существует и подключён (ленивое переподключение)."""
-    global KAFKA_PRODUCER
-    if KAFKA_PRODUCER and not KAFKA_PRODUCER._closed:
-        return KAFKA_PRODUCER
-    log.warning("Kafka producer absent, trying to (re)connect...")
-    KAFKA_PRODUCER = AIOKafkaProducer(
+# Kafka (ленивое подключение)
+PRODUCER: Optional[AIOKafkaProducer] = None
+async def kafka() -> AIOKafkaProducer:
+    global PRODUCER
+    if PRODUCER and not PRODUCER._closed:
+        return PRODUCER
+    PRODUCER = AIOKafkaProducer(
         bootstrap_servers=CONF.kafka.brokers,
         value_serializer=lambda v: json.dumps(v, ensure_ascii=False).encode(),
-        linger_ms=100,
     )
-    await KAFKA_PRODUCER.start()
-    log.info("Kafka producer started lazily.")
-    return KAFKA_PRODUCER
+    await PRODUCER.start()
+    log.info("Kafka producer ready")
+    return PRODUCER
 
+###############################################################################
+# ─────────────────────────────  константы / util  ────────────────────────────
+###############################################################################
+MENTION_RE = re.compile(r"\bбот\b|@MoscosAlertBot", re.I)
 
-MENTION_RE = re.compile(r"\bбот\b|@MoscosAlertBot", flags=re.I)
-HELPFUL_HINTS: Final[list[str]] = [
-    "Не забывайте фиксировать исполнителей и сроки поручений.",
-    "Команда /mytasks покажет все ваши активные задачи.",
-    "Закрывайте выполненные задачи командой /done <id>.",
-    "Формулируйте поручения явно: кому, что, когда.",
-    "Для просмотра всех задач в чате используйте /alltasks.",
-    "Создавайте напоминания простым языком: «Позвони клиенту в 13:00».",
+HINTS: Final[list[str]] = [
+    "Не забывайте указывать дедлайн.",
+    "Команда /mytasks покажет ваши активные задачи.",
+    "«Покажи все» — список задач команды.",
+    "«Измени задачу 5: …» — поменять описание.",
 ]
 
+HELP_TEXT = (
+    "🤖 MOSCOS‑секретарь\n"
+    "\n"
+    "🔹 /ping — Проверка связи\n"
+    "🔹 /health — Проверка сервисов\n"
+    "🔹 /mytasks — Ваши задачи\n"
+    "🔹 /alltasks — Все задачи чата\n"
+    "🔹 /task 42 — Подробно о задаче №42\n"
+    "🔹 /done 42 — Отметить задачу №42 как выполненную\n"
+    "🔹 /undone 42 — Вернуть задачу №42 в работу\n"
+    "🔹 /search текст — Поиск задач по тексту\n"
+    "\n"
+    "Пишите обычным языком:\n"
+    "— Покажи все задачи\n"
+    "— Мои задачи\n"
+    "— Выполнил задачу 5\n"
+    "— Измени задачу 8: отправить сегодня\n"
+    "— Ищи отчёты по проекту\n"
+    "…и др.\n"
+    "\n"
+    "⚡️ Я понимаю фразы из переписки, сам выделяю задачи, контролирую дедлайны и напоминаю!\n"
+    "Всё для того, чтобы ничего не потерялось 🚀"
+)
+
+
+MEMORY_LEN: int = getattr(CONF, "memory_length", DEFAULT_MEMORY_LENGTH)
 
 def now_msk() -> datetime:
     from zoneinfo import ZoneInfo
     return datetime.now(tz=ZoneInfo("Europe/Moscow"))
 
-
-def random_hint() -> str:
-    return random.choice(HELPFUL_HINTS)
-
-
-async def show_typing(bot: Bot, chat_id: int, interval: float = 4.0):
+async def show_typing(chat_id: int):
+    """Имитация «печатает…»"""
     try:
         while True:
-            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-            await asyncio.sleep(interval)
+            await BOT.send_chat_action(chat_id, ChatAction.TYPING)
+            await asyncio.sleep(4)
     except asyncio.CancelledError:
         pass
 
-
-def kb_status(task_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="✅ Выполнено", callback_data=f"done:{task_id}"),
-                InlineKeyboardButton(text="❌ Не выполнено", callback_data=f"fail:{task_id}"),
-            ]
-        ]
-    )
-
-
+###############################################################################
+# ────────────────────────────────  модели  ──────────────────────────────────
+###############################################################################
 class LLMTask(BaseModel):
-    type: str = Field(..., pattern="^(task|reminder)$")
-    description: str = Field(min_length=3)
+    type: str = Field(pattern="^(task|reminder)$")
+    description: str
     assignee_username: Optional[str] = None
-    remind_at: Optional[str] = None
+    remind_at: Optional[str] = None       # raw‑строка («завтра», «17:00», …)
 
+class Intent(BaseModel):
+    intent: str                           # show_my, complete, search, …
+    task_id: Optional[int] = None
+    text:    Optional[str] = None
 
-LLMTaskAdapter = TypeAdapter(LLMTask)
+###############################################################################
+# ──────────────────────────  память последних сообщений  ─────────────────────
+###############################################################################
+# message_memory[user_id] = deque[str]  (макс. MEMORY_LEN)
+message_memory: dict[int, deque[str]] = {}
 
+def remember(uid: int, text: str) -> None:
+    dq = message_memory.setdefault(uid, deque(maxlen=MEMORY_LEN))
+    dq.append(text)
 
-# ───── OpenAI & парсинг поручений ────────────────────────────────────────────
-async def call_chat(
-        messages: list[dict[str, str]],
-        temperature: float = 0.3,
-        *,
-        retries: int = 2,
-        json_mode: bool = False,
-) -> str:
-    backoff = 2.0
-    for attempt in range(retries + 1):
-        try:
-            rsp = await OPENAI_CLIENT.chat.completions.create(
-                model=CONF.openai.model,
-                temperature=temperature,
-                messages=messages,
-                **({"response_format": {"type": "json_object"}} if json_mode else {}),
-            )
-            return rsp.choices[0].message.content.strip()
-        except Exception as exc:
-            if attempt == retries:
-                log.exception("LLM failed after retries: %s", exc)
-                raise
-            await asyncio.sleep(backoff)
-            backoff *= 2
+def last_messages(uid: int) -> list[str]:
+    return list(message_memory.get(uid, []))
 
-
-async def ask_llm(question: str) -> str:
-    try:
-        answer = await call_chat(
-            [
-                {"role": "system", "content": "Ты корпоративный ассистент. Отвечай кратко и по делу."},
-                {"role": "user", "content": question},
-            ]
-        )
-        return answer or "🤖 (пустой ответ LLM)"
-    except Exception:
-        return "🤖 Не могу сейчас ответить, попробуйте позже."
-
-
-async def parse_task_llm(text_raw: str) -> Optional[LLMTask]:
-    prompt = (
-        "Ты — AI‑помощник. Проверь сообщение пользователя. "
-        "Если в сообщении есть поручение или напоминание, ответь *строго* одним JSON‑объектом "
-        "со схемой {\"type\":\"task|reminder\",\"description\":str,"
-        "\"assignee_username\":str|null,\"remind_at\":str|null}. "
-        "Без комментариев, перевода строк и пояснений. "
-        "Если поручения нет — верни null."
+###############################################################################
+# ───────────────────────  OpenAI & парсеры (NLP)  ────────────────────────────
+###############################################################################
+async def llm(messages: list[dict], *, temp=0.3, json_mode=False) -> str:
+    rsp = await OPENAI.chat.completions.create(
+        model=CONF.openai.model,
+        temperature=temp,
+        messages=messages,
+        **({"response_format": {"type": "json_object"}} if json_mode else {}),
     )
+    return rsp.choices[0].message.content.strip()
+
+# ---------- Intent -----------------------------------------------------------
+INTENT_PROMPT = (
+    "Ты корпоративный секретарь‑бот. На основе диалога определи намерение "
+    "пользователя и верни **ТОЛЬКО** JSON: "
+    '{"intent": str, "task_id": int|null, "text": str|null}. '
+    "intent ∈ {show_my, show_all, show_one, complete, undone, "
+    "update_desc, search, help, unknown}. "
+    "Учитывай контекст последних сообщений."
+)
+
+async def parse_intent(text: str, ctx: list[str]) -> Optional[Intent]:
     try:
-        raw_json = await call_chat(
+        raw = await llm(
             [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": text_raw},
+                {"role": "system", "content": INTENT_PROMPT},
+                {"role": "user",   "content": "\n".join(ctx + [text])},
             ],
-            temperature=0.2,
+            temp=0.15,
             json_mode=True,
         )
-        if raw_json.lower() in {"", "null"}:
+        if raw.lower() == "null":
             return None
-        try:
-            return LLMTaskAdapter.validate_json(raw_json)
-        except (ValidationError, json.JSONDecodeError):
-            # Fallback: выдёргиваем первую {...}
-            if match := re.search(r"\{.*\}", raw_json, flags=re.S):
-                try:
-                    return LLMTaskAdapter.validate_json(match.group(0))
-                except Exception:
-                    pass
-        return None
-    except Exception:
+        return Intent.model_validate_json(raw)
+    except (ValidationError, Exception):
         return None
 
+# ---------- Task -------------------------------------------------------------
+TASK_PROMPT = (
+    "Ты корпоративный секретарь. "
+    "Если пользователь явно ставит ЗАДАЧУ (есть действие, исполнитель и/или срок), верни JSON. "
+    "Если это обсуждение, благодарность, уточнение, вопрос, пересылка, комментарий, болтовня или файл — всегда возвращай null."
+)
 
-# ───── Отправка в Kafka с диагностикой ──────────────────────────────────────
-async def safe_kafka_send(topic: str, value: dict) -> None:
+
+async def parse_task(text: str, ctx: list[str]) -> Optional[LLMTask]:
     try:
-        producer = await get_producer()
-        await producer.send_and_wait(topic, value)
-    except Exception as exc:
-        log.exception(f"Kafka send failed for topic {topic}: {exc}")
-
-
-# ───── БД-утилиты ────────────────────────────────────────────────────────────
-async def ensure_user_saved(user: types.User) -> None:
-    async with db_session() as session:
-        await session.execute(
-            text(
-                """
-                INSERT INTO users (id, username, first_name, last_name)
-                VALUES (:id, :un, :fn, :ln)
-                ON CONFLICT (id) DO UPDATE SET
-                      username    = COALESCE(EXCLUDED.username, users.username),
-                      first_name  = COALESCE(EXCLUDED.first_name, users.first_name),
-                      last_name   = COALESCE(EXCLUDED.last_name, users.last_name)
-                """
-            ),
-            {
-                "id": user.id,
-                "un": user.username,
-                "fn": user.first_name,
-                "ln": user.last_name,
-            },
+        raw = await llm(
+            [
+                {"role": "system", "content": TASK_PROMPT},
+                {"role": "user",   "content": "\n".join(ctx + [text])},
+            ],
+            temp=0.25,
+            json_mode=True,
         )
-        await session.commit()
+        if raw.lower() == "null":
+            return None
+        return LLMTask.model_validate_json(raw)
+    except (ValidationError, Exception):
+        return None
 
+async def answer_llm(question: str, ctx: list[str]) -> str:
+    try:
+        return await llm(
+            [
+                {"role": "system", "content": "Ты корпоративный ассистент. Отвечай кратко и по делу."},
+                {"role": "user",   "content": "\n".join(ctx + [question])},
+            ],
+            temp=0.4,
+        )
+    except Exception:
+        return "🤖 Сейчас не могу ответить."
 
-async def get_user_tag(user_id: Optional[int]) -> str:
-    if not user_id:
+###############################################################################
+# ──────────────────────────  БД‑утилиты  ─────────────────────────────────────
+###############################################################################
+async def save_user(u: types.User):
+    async with db() as s:
+        await s.execute(
+            sql("INSERT INTO users (id,username,first_name,last_name) "
+                "VALUES (:i,:u,:f,:l) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "username=EXCLUDED.username, first_name=EXCLUDED.first_name, last_name=EXCLUDED.last_name"),
+            {"i": u.id, "u": u.username, "f": u.first_name, "l": u.last_name},
+        )
+        await s.commit()
+
+async def tag(uid: Optional[int]) -> str:
+    if not uid:
         return ""
-    async with db_session() as session:
-        res = await session.execute(
-            text("SELECT username, first_name, last_name FROM users WHERE id=:id"),
-            {"id": user_id},
-        )
-        row = res.first()
+    async with db() as s:
+        row = (await s.execute(sql("SELECT username,first_name,last_name FROM users WHERE id=:id"), {"id": uid})).first()
     if not row:
-        return f"[{user_id}]"
+        return f"[{uid}]"
     username, first, last = row
-    return f"@{username}" if username else (f"{first} {last}".strip() or f"[{user_id}]")
+    return f"@{username}" if username else (f"{first} {last}".strip() or f"[{uid}]")
 
+###############################################################################
+# ──────────────────────────  UI: список задач  ───────────────────────────────
+###############################################################################
+async def list_tasks(msg: Message, *, assignee: Optional[int], page=1, search=""):
+    MAX_TASK_LINES = 25
+    MAX_REPLY_LEN = 3800
 
-# ───── Список, поиск, пагинация задач ────────────────────────────────────────
-
-async def show_tasks(m: Message, user_id: Optional[int], chat_id: int, page: int = 1, search: str = ""):
-    async with db_session() as session:
-        query = "SELECT id, description, status FROM events WHERE chat_id=:cid"
-        params = {"cid": chat_id}
-        if user_id:
-            query += " AND assignee_id=:uid"
-            params["uid"] = user_id
+    async with db() as s:
+        clause, p = "FROM events WHERE chat_id=:cid", {"cid": msg.chat.id}
+        if assignee:
+            clause += " AND assignee_id=:uid"
+            p["uid"] = assignee
         if search:
-            query += " AND description ILIKE :search"
-            params["search"] = f"%{search}%"
-        query += " ORDER BY id DESC LIMIT :limit OFFSET :offset"
-        params["limit"] = TASKS_PAGE_SIZE
-        params["offset"] = (page - 1) * TASKS_PAGE_SIZE
-        res = await session.execute(text(query), params)
-        tasks = res.fetchall()
+            clause += " AND description ILIKE :q"
+            p["q"] = f"%{search}%"
+        rows = (await s.execute(
+            sql(f"SELECT id,description,status {clause} ORDER BY id DESC LIMIT :l OFFSET :o"),
+            {**p, "l": TASKS_PAGE_SIZE, "o": (page - 1) * TASKS_PAGE_SIZE},
+        )).all()
 
-        if not tasks:
-            await m.reply("Нет задач.")
-            return
+    rows = rows[:MAX_TASK_LINES]
+    if not rows:
+        return await msg.reply("Нет задач.")
 
-        text_lines = [f"*Задачи (стр. {page}):*"]
-        for task in tasks:
-            emoji = "✅" if task.status == "done" else "🔴"
-            text_lines.append(f"{emoji} #{task.id}: {task.description[:50]} /task {task.id}")
-        text = "\n".join(text_lines)
+    hdr = "Мои задачи" if assignee else "Задачи чата"
+    lines = [f"*{hdr} (стр. {page})*"]
+    for r in rows:
+        emoji = "✅" if r.status == "done" else "🔴"
+        lines.append(f"{emoji} `#{r.id}` {r.description[:60]}")
 
-        builder = InlineKeyboardBuilder()
-        if page > 1:
-            builder.button(text="⬅️ Назад", callback_data=f"tasks_prev:{user_id}:{chat_id}:{page - 1}:{search}")
-        if len(tasks) == TASKS_PAGE_SIZE:
-            builder.button(text="➡️ Далее", callback_data=f"tasks_next:{user_id}:{chat_id}:{page + 1}:{search}")
+    # Лимит на размер сообщения Telegram
+    reply = ""
+    for line in lines:
+        if len(reply) + len(line) > MAX_REPLY_LEN:
+            reply += "\n..."
+            break
+        reply += line + "\n"
 
-        await m.reply(text, reply_markup=builder.as_markup())
+    kb = InlineKeyboardBuilder()
+    if page > 1:
+        kb.button(text="⬅", callback_data=f"pg:{assignee}:{page-1}:{search}")
+    if len(rows) == TASKS_PAGE_SIZE:
+        kb.button(text="➡", callback_data=f"pg:{assignee}:{page+1}:{search}")
+
+    await msg.reply(reply, reply_markup=kb.as_markup())
 
 
-@ROUTER.callback_query(F.data.startswith("tasks_prev:") | F.data.startswith("tasks_next:"))
-async def cb_pagination(c: types.CallbackQuery):
-    parts = c.data.split(":")
-    user_id = int(parts[1]) if parts[1] != "None" else None
-    chat_id = int(parts[2])
-    page = int(parts[3])
-    search = parts[4] if len(parts) > 4 else ""
-    await show_tasks(c.message, user_id, chat_id, page, search)
+@ROUTER.callback_query(F.data.startswith("pg:"))
+async def cb_pg(c: types.CallbackQuery):
+    _, uid, pg, q = c.data.split(":", 3)
+    await list_tasks(c.message,
+                     assignee=None if uid == "None" else int(uid),
+                     page=int(pg),
+                     search=q)
     await c.answer()
-
-
-async def show_task_detail(m: Message, task_id: int):
-    async with db_session() as session:
-        res = await session.execute(text(
-            "SELECT id, description, status, assignee_id, remind_at FROM events WHERE id=:id"
-        ), {"id": task_id})
-        row = res.first()
-        if not row:
-            await m.reply("Задача не найдена.")
-            return
-        tag = await get_user_tag(row.assignee_id)
-        remind = row.remind_at or "-"
-        emoji = "✅" if row.status == "done" else "🔴"
-        await m.reply(
-            f"{emoji} *#{row.id}*\n"
-            f"{row.description}\n"
-            f"Исполнитель: {tag}\n"
-            f"Статус: {row.status}\n"
-            f"Дедлайн: {remind}"
-        )
-
-
-# ───── Команды и обработчики ────────────────────────────────────────────────
-
-@ROUTER.message(CommandStart())
-async def cmd_start(m: Message) -> None:
-    await m.reply(f"👋 Привет, {m.from_user.first_name}!\nЯ помогаю вести задачи и дедлайны.\nДля справки — /help.")
-
-
-@ROUTER.message(F.text.casefold() == "/ping")
-async def cmd_ping(m: Message) -> None:
-    await m.reply("pong")
-
-
-@ROUTER.message(F.text.casefold() == "/help")
-async def cmd_help(m: Message) -> None:
-    await m.reply(
-        "🤖 *AI‑ассистент MOSCOS*\n"
-        "/ping — проверка связи\n"
-        "/health — статус сервисов\n"
-        "/mytasks — мои задачи\n"
-        "/alltasks — все задачи\n"
-        "/task <id> — подробности\n"
-        "/done <id> — выполнить\n"
-        "/undone <id> — вернуть в работу\n"
-        "/search <текст> — поиск\n"
-        "/assign @user <текст> — вручную"
-    )
-
-
-@ROUTER.message(Command("mytasks"))
-async def cmd_mytasks(m: Message, command: CommandObject):
-    await show_tasks(m, m.from_user.id, m.chat.id, page=1)
-
-
-@ROUTER.message(Command("alltasks"))
-async def cmd_alltasks(m: Message, command: CommandObject):
-    await show_tasks(m, None, m.chat.id, page=1)
-
-
-@ROUTER.message(Command("task"))
-async def cmd_task(m: Message, command: CommandObject):
-    try:
-        task_id = int(command.args.strip())
-    except Exception:
-        await m.reply("Укажи id задачи, например: /task 123")
-        return
-    await show_task_detail(m, task_id)
-
-
-@ROUTER.message(Command("undone"))
-async def cmd_undone(m: Message, command: CommandObject):
-    try:
-        task_id = int(command.args.strip())
-    except Exception:
-        await m.reply("Укажи id задачи, например: /undone 123")
-        return
-    async with db_session() as session:
-        await session.execute(text("UPDATE events SET status='active' WHERE id=:id"), {"id": task_id})
-        await session.commit()
-    await m.reply(f"🔁 Задача #{task_id} возвращена в активные")
-
-
-@ROUTER.message(Command("search"))
-async def cmd_search(m: Message, command: CommandObject):
-    query = command.args.strip()
-    if not query:
-        await m.reply("Укажи поисковый текст, например: /search отчет")
-        return
-    await show_tasks(m, m.from_user.id, m.chat.id, page=1, search=query)
-
-
-@ROUTER.message(F.text.casefold() == "/health")
-async def cmd_health(m: Message) -> None:
-    results: list[str] = []
-    try:
-        async with ENGINE.connect() as conn:
-            await conn.execute(text("SELECT 1"))
-        results.append("✅ DB")
-    except Exception as exc:
-        results.append(f"❌ DB ({exc})")
-    try:
-        producer = await get_producer()
-        await producer.send_and_wait(
-            topic=CONF.kafka.topics.raw,
-            value={"health": datetime.utcnow().isoformat()},
-        )
-        results.append("✅ Kafka")
-    except Exception as exc:
-        results.append(f"❌ Kafka ({exc})")
-    try:
-        await call_chat([{"role": "user", "content": ""}], retries=0)
-        results.append("✅ AI")
-    except Exception as exc:
-        results.append(f"❌ AI ({exc})")
-    await m.reply(" | ".join(results))
-
 
 @ROUTER.callback_query(F.data.startswith("done:"))
-async def cb_done(c: types.CallbackQuery) -> None:
-    task_id = int(c.data.split(":", maxsplit=1)[1])
-    async with db_session() as session:
-        await session.execute(text("UPDATE events SET status='done' WHERE id=:id"), {"id": task_id})
-        await session.commit()
-    await c.message.edit_text(f"✅ Задача #{task_id} выполнена!")
-    await c.answer()
+async def cb_done(c: types.CallbackQuery):
+    tid = int(c.data.split(":")[1])
+    try:
+        await mark_status(tid, "done", c.message)
+        await c.message.edit_text("✅ Задача выполнена!")
+    except Exception as ex:
+        await c.answer("Ошибка: задача не найдена или уже завершена.", show_alert=True)
+    else:
+        await c.answer()
 
 
 @ROUTER.callback_query(F.data.startswith("fail:"))
-async def cb_fail(c: types.CallbackQuery) -> None:
-    task_id = int(c.data.split(":", maxsplit=1)[1])
-    async with db_session() as session:
-        await session.execute(text("UPDATE events SET status='failed' WHERE id=:id"), {"id": task_id})
-        await session.commit()
-    await c.message.edit_text(f"❌ Задача #{task_id} не выполнена!")
+async def cb_fail(c: types.CallbackQuery):
+    tid = int(c.data.split(":")[1])
+    await mark_status(tid, "failed", c.message)
+    await c.message.edit_text("❌ Задача отменена!")
     await c.answer()
 
 
-@ROUTER.message()
-async def on_message(m: Message) -> None:
-    text_raw = m.text or ""
-    await ensure_user_saved(m.from_user)
 
-    typing_task = asyncio.create_task(show_typing(BOT, m.chat.id))
+###############################################################################
+# ────────────────────────  напоминания / рейтинг  ────────────────────────────
+###############################################################################
+async def remind_job():
+    now, hl = datetime.now(UTC), datetime.now(UTC) + timedelta(hours=1)
+    async with db() as s:
+        rows = (await s.execute(
+            sql("SELECT id,description,assignee_id "
+                "FROM events WHERE status='active' AND remind_at BETWEEN :n AND :h"),
+            {"n": now, "h": hl},
+        )).all()
+    for r in rows:
+        if r.assignee_id:
+            try:
+                await BOT.send_message(
+                    r.assignee_id,
+                    f"⏰ Через час дедлайн `#{r.id}`: {r.description}",
+                )
+            except Exception:
+                pass
 
-    try:
-        # 1. LLM-ответ (если вопрос или обращение к боту)
-        if text_raw.endswith("?") or MENTION_RE.search(text_raw):
-            await m.reply(await ask_llm(text_raw))
-            return
+async def leaderboard_job():
+    week = datetime.now(UTC) - timedelta(days=7)
+    async with db() as s:
+        rows = (await s.execute(
+            sql("SELECT assignee_id, COUNT(*) cnt, "
+                "AVG(EXTRACT(EPOCH FROM (completed_at - created_at))/3600) hrs "
+                "FROM events WHERE status='done' AND completed_at>=:d "
+                "GROUP BY assignee_id ORDER BY cnt DESC"),
+            {"d": week},
+        )).all()
+    if not rows:
+        return
 
-        # 2. Пропускаем команды
-        if text_raw.startswith(("/", "!", "@")):
-            return
+    msg = ["🏆 <b>Топ исполнителей недели</b>"]
+    for i, r in enumerate(rows, 1):
+        place = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"{i}."
+        msg.append(f"{place} {await tag(r.assignee_id)} — {r.cnt} задач, ⏱ {r.hrs:.1f} ч")
 
-        # 3. Парсим через LLM
-        parsed = await parse_task_llm(text_raw)
-        if parsed:
-            assignee_id: Optional[int] = None
-            if parsed.assignee_username:
-                async with db_session() as session:
-                    res = await session.execute(
-                        text("SELECT id FROM users WHERE username=:un"), {"un": parsed.assignee_username}
-                    )
-                    row = res.first()
-                    assignee_id = row.id if row else None
-            event_payload = {
-                "type": parsed.type,
-                "description": parsed.description,
-                "assignee_id": assignee_id,
-                "chat_id": m.chat.id,
-                "created_by": m.from_user.id,
-                "remind_at": parsed.remind_at,
-                "status": "active",
-            }
-            await safe_kafka_send(CONF.kafka.topics.tasks, event_payload)
-            tag = await get_user_tag(assignee_id)
-            await m.reply(f"🆕 {parsed.description} {tag}".strip())
-            return
+    await BOT.send_message(CONF.telegram.main_chat, "\n".join(msg), parse_mode="HTML")
 
-        # 4. Просто пишем сырое сообщение в Kafka
-        await safe_kafka_send(
-            CONF.kafka.topics.raw,
-            {
-                "message_id": m.message_id,
-                "chat_id": m.chat.id,
-                "from_id": m.from_user.id,
-                "text": text_raw,
-                "date": m.date.isoformat(),
-            },
+
+###############################################################################
+# ───────────────────────────  Slash‑команды  ────────────────────────────────
+###############################################################################
+@ROUTER.message(CommandStart())
+async def cmd_start(m: Message):
+    await save_user(m.from_user)
+    await m.reply(f"👋 Привет, {m.from_user.first_name}!\nНапиши /help для справки.")
+
+@ROUTER.message(Command("help"))
+async def cmd_help(m: Message):
+    await m.reply(HELP_TEXT, parse_mode="HTML")
+
+@ROUTER.message(Command("memdebug"))
+async def cmd_memdebug(m: Message):
+    ctx = last_messages(m.from_user.id)
+    if ctx:
+        await m.reply("🧠 Вот твои последние сообщения:\n\n" + "\n".join(f"- {line}" for line in ctx))
+    else:
+        await m.reply("Память пуста.")
+
+
+@ROUTER.message(Command("ping"))
+async def cmd_ping(m: Message):
+    await m.reply("pong")
+
+@ROUTER.message(Command("mytasks"))
+async def cmd_mytasks(m: Message):
+    await list_tasks(m, assignee=m.from_user.id)
+
+@ROUTER.message(Command("alltasks"))
+async def cmd_alltasks(m: Message):
+    await list_tasks(m, assignee=None)
+
+@ROUTER.message(Command("task"))
+async def cmd_task(m: Message):
+    arg = (m.text.split(maxsplit=1)[1].strip() if len(m.text.split(maxsplit=1)) > 1 else "")
+    if not arg.isdigit():
+        return await m.reply("Пример: /task 42")
+    await show_task(m, int(arg))
+
+async def show_task(m: Message, tid: int):
+    async with db() as s:
+        row = (await s.execute(
+            sql("SELECT id,description,status,assignee_id,remind_at "
+                "FROM events WHERE id=:id"), {"id": tid})
+        ).first()
+    if not row:
+        return await m.reply("Задача не найдена.")
+
+    # Кнопка "Выполнено" только для невыполненных задач!
+    kb = None
+    if row.status != "done":
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="✅ Выполнено", callback_data=f"done:{row.id}"),
+                    InlineKeyboardButton(text="❌ Не выполнено", callback_data=f"fail:{row.id}")
+                ]
+            ]
         )
-    finally:  # ВЫНЕСЕН ВНЕ БЛОКА if parsed!
+
+    desc = html.escape(row.description)
+    user = html.escape(await tag(row.assignee_id))
+    dt = html.escape(row.remind_at or "-")
+    await m.reply(
+        f"<b>#{row.id}</b> {'✅' if row.status == 'done' else '🔴'}<br>"
+        f"{desc}<br>Исполнитель: {user}<br>Дедлайн: {dt}",
+        parse_mode="HTML",
+        reply_markup=kb
+    )
+
+
+@ROUTER.message(Command("search"))
+async def cmd_search(m: Message):
+    # Вытаскиваем аргумент команды вручную из текста сообщения
+    query = (m.text.split(maxsplit=1)[1].strip() if len(m.text.split(maxsplit=1)) > 1 else "")
+    if not query:
+        return await m.reply("Пример: /search отчёт")
+    await list_tasks(m, assignee=m.from_user.id, search=query)
+
+
+###############################################################################
+# ───────────────────────────────  /health  ──────────────────────────────────
+###############################################################################
+
+BOT_VERSION = "1.6.0"
+
+@ROUTER.message(F.text.casefold() == "/health")
+async def cmd_health(m: Message):
+    from time import perf_counter
+
+    results: list[str] = []
+    checks = []
+
+    log.info(f"/health requested by {m.from_user.id} ({await tag(m.from_user.id)})")
+
+    # DB
+    t0 = perf_counter()
+    try:
+        async with ENGINE.connect() as c:
+            await c.execute(sql("SELECT 1"))
+        elapsed = int((perf_counter() - t0) * 1000)
+        results.append(f"✅ <b>DB</b> <code>{elapsed}мс</code>")
+        log.info(f"DB health: OK ({elapsed} ms)")
+    except Exception as e:
+        results.append(f"❌ <b>DB</b> <code>{str(e)}</code>")
+        log.error(f"DB health: {e}")
+
+    # Kafka
+    t0 = perf_counter()
+    try:
+        await (await kafka()).send_and_wait(
+            topic=CONF.kafka.topics.raw,
+            value={"ts": datetime.now(UTC).isoformat()},
+        )
+        elapsed = int((perf_counter() - t0) * 1000)
+        results.append(f"✅ <b>Kafka</b> <code>{elapsed}мс</code>")
+        log.info(f"Kafka health: OK ({elapsed} ms)")
+    except Exception as e:
+        results.append(f"❌ <b>Kafka</b> <code>{str(e)}</code>")
+        log.error(f"Kafka health: {e}")
+
+    # OpenAI
+    t0 = perf_counter()
+    try:
+        await llm([{"role": "user", "content": ""}], temp=0.4)
+        elapsed = int((perf_counter() - t0) * 1000)
+        results.append(f"✅ <b>AI</b> <code>{elapsed}мс</code>")
+        log.info(f"OpenAI health: OK ({elapsed} ms)")
+    except Exception as e:
+        results.append(f"❌ <b>AI</b> <code>{str(e)}</code>")
+        log.error(f"OpenAI health: {e}")
+
+    # ERP (если настроено)
+    erp_url = getattr(CONF, "erp_url", None)
+    if erp_url:
+        t0 = perf_counter()
+        try:
+            r = await HTTPX.get(erp_url, timeout=5)
+            elapsed = int((perf_counter() - t0) * 1000)
+            if r.status_code == 200:
+                results.append(f"✅ <b>ERP</b> <code>{elapsed}мс</code>")
+                log.info(f"ERP health: OK ({elapsed} ms)")
+            else:
+                results.append(f"❌ <b>ERP</b> <code>{r.status_code}</code>")
+                log.warning(f"ERP health: status {r.status_code}")
+        except Exception as e:
+            results.append(f"❌ <b>ERP</b> <code>{str(e)}</code>")
+            log.error(f"ERP health: {e}")
+
+    msg = (
+        "<b>MOSCOS‑бот: Healthcheck</b>\n"
+        f"{' | '.join(results)}\n"
+        f"v{BOT_VERSION} | <code>{socket.gethostname()}</code> | <code>{datetime.now().strftime('%H:%M:%S')}</code>"
+    )
+    await m.reply(msg, parse_mode="HTML")
+
+
+###############################################################################
+# ───────────────────────────  Главный handler  ──────────────────────────────
+###############################################################################
+@ROUTER.message()
+async def incoming(m: Message):
+    await save_user(m.from_user)
+    remember(m.from_user.id, m.text or "")
+
+    # Логируем память сразу после сохранения
+    ctx = last_messages(m.from_user.id)[:-1]
+    log.info(f"[MEMORY] User {m.from_user.id} last messages: {ctx}")
+
+    # Новый фильтр: не реагируем на болтовню/обсуждение/файлы
+    if is_chatter(m.text) or m.content_type != "text":
+        return
+
+
+    typing_task = asyncio.create_task(show_typing(m.chat.id))
+    try:
+        ctx = last_messages(m.from_user.id)[:-1]  # всё, кроме текущего
+
+        # 1. intent‑NLP
+        if (inp := await parse_intent(m.text or "", ctx)) and await exec_intent(m, inp):
+            return
+
+        # 2. direct question to bot
+        if m.text and (m.text.endswith("?") or MENTION_RE.search(m.text)):
+            return await m.reply(await answer_llm(m.text, ctx))
+
+        # 3. task detection
+        if (t := await parse_task(m.text or "", ctx)):
+            return await register_task(m, t)
+
+        # 4. raw log to Kafka
+        await safe_kafka_send(CONF.kafka.topics.raw, {
+            "chat_id": m.chat.id,
+            "from_id": m.from_user.id,
+            "text": m.text,
+            "ts": datetime.now(UTC).isoformat(),
+        })
+    finally:
         typing_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await typing_task
 
-# ───── Планировщик напоминаний ──────────────────────────────────────────────
-SCHEDULER = AsyncIOScheduler(timezone=now_msk().tzinfo)
+###############################################################################
+# ───────────────────────────  Task helpers  ─────────────────────────────────
+###############################################################################
+async def exec_intent(m: Message, i: Intent) -> bool:
+    if i.intent == "show_my":
+        await list_tasks(m, assignee=m.from_user.id)
+    elif i.intent == "show_all":
+        await list_tasks(m, assignee=None)
+    elif i.intent == "show_one" and i.task_id:
+        await show_task(m, i.task_id)
+    elif i.intent == "complete" and i.task_id:
+        await mark_status(i.task_id, "done", m)
+    elif i.intent == "undone" and i.task_id:
+        await mark_status(i.task_id, "active", m)
+    elif i.intent == "update_desc" and i.task_id and i.text:
+        await update_desc(i.task_id, i.text, m)
+    elif i.intent == "search" and i.text:
+        await list_tasks(m, assignee=m.from_user.id, search=i.text)
+    elif i.intent == "help":
+        await m.reply(HELP_TEXT)
+    else:
+        return False
+    return True
 
-
-async def send_morning() -> None:
-    msg = f"🌞 Доброе утро!\nСегодня {now_msk():%A, %d %B}.\n{random_hint()}"
-    await BOT.send_message(CONF.telegram.main_chat, msg)
-
-
-async def send_hint() -> None:
-    await BOT.send_message(CONF.telegram.main_chat, f"💡 {random_hint()}")
-
-
-def schedule_tasks() -> None:
-    SCHEDULER.add_job(send_morning, "cron", hour=9, minute=0)
-    for hour, minute in [(9, 30), (13, 0), (15, 30)]:
-        SCHEDULER.add_job(send_hint, "cron", hour=hour, minute=minute)
-
-
-# ───── Жизненный цикл ───────────────────────────────────────────────────────
-async def on_startup() -> None:
-    global KAFKA_PRODUCER
-    import os
-    log.info(f"KAFKA_BROKERS from env: {os.environ.get('KAFKA_BROKERS')!r}")
-    log.info(f"Parsed brokers: {CONF.kafka.brokers!r}")
-    try:
-        log.info(f"Kafka brokers from config: {CONF.kafka.brokers!r}")
-        KAFKA_PRODUCER = AIOKafkaProducer(
-            bootstrap_servers=CONF.kafka.brokers,
-            value_serializer=lambda v: json.dumps(v, ensure_ascii=False).encode(),
-            linger_ms=100,
+async def mark_status(tid: int, st: str, m: Message):
+    async with db() as s:
+        await s.execute(
+            sql("UPDATE events SET status=:s, completed_at=NOW() AT TIME ZONE 'UTC' "
+                "WHERE id=:id"),
+            {"s": st, "id": tid},
         )
-        await KAFKA_PRODUCER.start()
-        log.info("Kafka producer started.")
-    except Exception as e:
-        log.error(f"Kafka producer FAILED to start: {e}", exc_info=True)
-        KAFKA_PRODUCER = None
+        await s.commit()
+    await m.reply("✅ Выполнено!" if st == "done" else "🔁 Вернул в работу")
 
-    schedule_tasks()
-    SCHEDULER.start()
-    log.info("Scheduler started.")
+async def update_desc(tid: int, desc: str, m: Message):
+    async with db() as s:
+        await s.execute(sql("UPDATE events SET description=:d WHERE id=:id"), {"d": desc, "id": tid})
+        await s.commit()
+    await m.reply("📝 Описание обновлено")
+
+# ------------------- уточнения при постановке задачи ------------------------
+import time
+pending_state: dict[int, tuple[LLMTask, float]] = {}
+
+def parse_deadline(raw: str) -> Optional[str]:
+    dt = dateparser.parse(
+        raw,
+        languages=["ru"],
+        settings={"PREFER_DATES_FROM": "future", "RELATIVE_BASE": now_msk()},
+    )
+    if not dt:
+        return None
+    return dt.astimezone().isoformat(timespec="minutes")
+
+async def get_active_usernames(chat_id=None) -> list[str]:
+    async with db() as s:
+        if chat_id:
+            rows = await s.execute(sql(
+                "SELECT DISTINCT username FROM users "
+                "WHERE username IS NOT NULL AND username != '' AND last_chat_id=:cid"
+            ), {"cid": chat_id})
+        else:
+            rows = await s.execute(sql("SELECT username FROM users WHERE username IS NOT NULL AND username != ''"))
+        return [f"@{row[0]}" for row in rows.fetchall()]
 
 
-async def on_shutdown() -> None:
-    log.info("Shutting down...")
-    SCHEDULER.shutdown(wait=False)
-    if KAFKA_PRODUCER:
-        await KAFKA_PRODUCER.stop()
-    await BOT.session.close()
-    await ENGINE.dispose()
-    await OPENAI_CLIENT.close()
-    await HTTPX_CLIENT.aclose()
-    log.info("Shutdown complete.")
+async def register_task(m: Message, t: LLMTask):
+    uid = m.from_user.id
+
+    # --- 1. Проверка pending-state (ожидание уточнений) ---
+    entry = pending_state.get(uid)
+    prev = None
+    if entry:
+        prev, created_at = entry
+        # Автоочистка pending после 10 минут
+        if time.time() - created_at > 600:
+            pending_state.pop(uid)
+            prev = None
+
+    # --- 2. Список «пустых» глаголов, которые не считаются задачами ---
+    BAD_VERBS = {
+        "напомнить", "напоминание", "сделать", "позвонить", "отправить",
+        "сообщить", "спросить", "уточнить", "узнать", "обсудить"
+    }
+    desc_clean = (t.description or "").strip().lower()
+    if desc_clean in BAD_VERBS or not t.description or len(desc_clean) < 8:
+        return  # Не создаём задачу из мусора
+
+    # --- 3. Если ждали уточнение — подтянуть недостающие поля из pending ---
+    if prev:
+        t.description = prev.description
+        if not t.remind_at:
+            t.remind_at = parse_deadline(m.text or "") or prev.remind_at
+        if not t.assignee_username:
+            t.assignee_username = prev.assignee_username
+
+    # --- 4. Проверяем обязательные поля, если их нет — сохраняем state и уточняем ---
+    if not t.remind_at:
+        pending_state[uid] = (t, time.time())
+        return await m.reply("🕒 Когда дедлайн? Например: «до пятницы», «17:00», «завтра».")
+
+    if not t.assignee_username:
+        pending_state[uid] = (t, time.time())
+        return await m.reply("Кто исполнитель? Напишите «@user» или «мне».")
+
+    # --- 5. Определяем ID исполнителя ---
+    assignee_id = None
+    uname = (t.assignee_username or "").strip().lower()
+    if uname in {"", "мне", "я", "myself"}:
+        assignee_id = uid
+    else:
+        if uname.startswith("@"):
+            uname = uname[1:]
+        async with db() as s:
+            row = (await s.execute(
+                sql("SELECT id FROM users WHERE LOWER(username)=:u"), {"u": uname}
+            )).first()
+            assignee_id = row.id if row else None
+
+    # --- 6. Если не найден — предлагаем варианты ---
+    if not assignee_id:
+        user_list = await get_active_usernames()
+        msg = "Не знаю такого пользователя. Напишите «@user» или «мне»."
+        if user_list:
+            msg += "\nДоступные исполнители: " + ", ".join(user_list)
+        pending_state[uid] = (t, time.time())
+        return await m.reply(msg)
+
+    # --- 7. Всё ок — очищаем pending и сохраняем задачу ---
+    pending_state.pop(uid, None)
+
+    payload = {
+        "type": t.type,
+        "description": t.description,
+        "assignee_id": assignee_id,
+        "chat_id": m.chat.id,
+        "created_by": uid,
+        "remind_at": t.remind_at,
+        "status": "active",
+    }
+    await safe_kafka_send(CONF.kafka.topics.tasks, payload)
+
+    # --- 8. Красивый вывод, HTML-экранирование ---
+    dt_human = datetime.fromisoformat(t.remind_at).strftime("%d.%m %H:%M")
+    desc = html.escape(t.description)
+    user = html.escape(await tag(assignee_id))
+    dt = html.escape(dt_human)
+    await m.reply(f"🆕 {desc} {user} (до {dt})", parse_mode="HTML")
+
+    log.info(f"Поставлена задача: {desc} -> {user} (до {dt})")
 
 
-# ───── Точка входа ──────────────────────────────────────────────────────────
-def main() -> None:
+# -------------------------  Kafka helper  ------------------------------------
+async def safe_kafka_send(topic: str, data: dict):
     try:
-        asyncio.run(DP.start_polling(BOT, on_startup=on_startup, on_shutdown=on_shutdown))
-    except (KeyboardInterrupt, SystemExit):
-        log.info("Interrupted by user")
+        await (await kafka()).send_and_wait(topic=topic, value=data)
+    except Exception as e:
+        log.warning("Kafka send error: %s", e)
+
+###############################################################################
+# ─────────────────────────────  Scheduler  ───────────────────────────────────
+###############################################################################
+SCHED = AsyncIOScheduler(timezone=now_msk().tzinfo)
+SCHED.add_job(remind_job,     "interval", minutes=30)
+SCHED.add_job(leaderboard_job,"cron",     day_of_week="mon", hour=9)
+SCHED.add_job(lambda: BOT.send_message(
+        CONF.telegram.main_chat,
+        f"🌞 Доброе утро!\nСегодня {now_msk():%A, %d %B}."),
+    "cron", hour=9)
+for h, m_ in [(9, 30), (13, 0), (15, 30)]:
+    SCHED.add_job(lambda: BOT.send_message(CONF.telegram.main_chat,
+                                           f"💡 {random.choice(HINTS)}"),
+                  "cron", hour=h, minute=m_)
+
+###############################################################################
+# ─────────────────────────────  Lifecycle  ───────────────────────────────────
+###############################################################################
+async def startup():
+    log.info("→ Инициализация бота MOSCOS...")
+    try:
+        await kafka()
+        log.info("→ Kafka: готово")
+    except Exception as e:
+        log.error(f"Kafka connection error: {e}")
+    SCHED.start()
+    log.info("→ Планировщик задач (apscheduler) стартовал")
+    log.info(f"→ BOT user: {await BOT.me()}")
 
 
-if __name__ == "__main__":
+async def shutdown():
+    log.info("→ Остановка MOSCOS‑bot ...")
+    SCHED.shutdown(wait=False)
+    if PRODUCER:
+        await PRODUCER.stop()
+        log.info("→ Kafka producer остановлен")
+    await HTTPX.aclose()
+    await ENGINE.dispose()
+    log.info("→ Все соединения закрыты")
+
+
+def main():
+    asyncio.run(DP.start_polling(BOT, on_startup=startup, on_shutdown=shutdown))
+
+if __name__ == "__main__":  # pragma: no cover
     main()
-

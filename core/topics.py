@@ -10,4 +10,3 @@ class KafkaTopic(str, Enum):
     TASK_ANALYTICS    = 'task_analytics'
     BOT_COMMAND       = 'bot_command'
     BOT_NOTIFICATION  = 'bot_notification'
-    # Добавляй свои топики по мере роста проекта
