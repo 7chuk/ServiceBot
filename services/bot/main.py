@@ -57,7 +57,7 @@ from core.constants import (
 from core.logger import setup_logger
 
 log = setup_logger("moscos.bot", "bot.log")
-log.info("====== Запуск MOSCOS‑bot (версия 1.6.0) ======")
+log.info("====== Запуск MOSCOS‑bot (версия 1.5.0) ======")
 
 
 ###############################################################################
@@ -413,7 +413,7 @@ async def cmd_start(m: Message):
 
 @ROUTER.message(Command("help"))
 async def cmd_help(m: Message):
-    await m.reply(HELP_TEXT, parse_mode="HTML")
+    await m.answer(HELP_TEXT, parse_mode="HTML")
 
 @ROUTER.message(Command("init_chats"))
 async def cmd_init_chats(m: Message):
@@ -443,7 +443,7 @@ async def cmd_memdebug(m: Message):
 
 @ROUTER.message(Command("ping"))
 async def cmd_ping(m: Message):
-    await m.reply("pong")
+    await m.answer("pong")
 
 @ROUTER.message(Command("mytasks"))
 async def cmd_mytasks(m: Message):
