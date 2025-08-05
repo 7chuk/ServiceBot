@@ -825,14 +825,15 @@ async def shutdown():
 
 from middlewares.access import AccessMiddleware
 
-# Создай функцию-фабрику для передачи SessionMaker через data
+
 class DBSessionMiddleware:
     def __init__(self, session_maker):
         self.session_maker = session_maker
 
     async def __call__(self, handler, event, data):
-        data['db_session_maker'] = self.session_maker
-        return await handler(event, data)
+        async with self.session_maker() as session:
+            data['session'] = session
+            return await handler(event, data)
 
 DP.message.middleware(DBSessionMiddleware(SessionMaker))
 DP.message.middleware(AccessMiddleware())
