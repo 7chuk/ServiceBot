@@ -1,6 +1,6 @@
 # MOSCOS service bot 🐙
 
-Версия: **1.4.0** *(2025-08-04)*
+Версия: **1.5.0** *(2025-08-05)*
 
 ## Описание проекта
 
@@ -167,6 +167,14 @@ Install development dependencies and run the test suite:
 pip install -r requirements-dev.txt && pytest
 ```
 ## Лог изменений
+
+### Версия 1.5
+
+* Переименован файл модели пользователя и обновлены импорты.
+* Middleware работы с БД переведён на `AsyncSession`.
+* Добавлена функция `save_event` в сервис `task_manager`.
+* В зависимости сервисов `bot` и `scheduler` добавлен пакет `pytz`.
+* Добавлен скрипт `bootstrap_moscos_service_bot.py` для быстрой инициализации проекта.
 
 ### Версия 1.4
 

@@ -11,7 +11,12 @@ docker‑compose.yml и т.д.  Существующие файлы не тро
     python bootstrap_moscos_service_bot.py .. --force  # перезаписывает в ../
 """
 from __future__ import annotations
-import argparse, datetime as dt, textwrap
+
+import argparse
+import json
+import datetime as dt
+import logging
+import textwrap
 from pathlib import Path
 
 YEAR = dt.date.today().year

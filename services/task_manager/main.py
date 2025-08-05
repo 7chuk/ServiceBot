@@ -44,6 +44,9 @@ from sqlalchemy.orm import (
 from core.config import cfg
 from core.logger import setup_logger
 
+# Публичные объекты модуля
+__all__ = ["save_event"]
+
 # ---------------------------------------------------------------------------
 # Константы / конфигурация
 # ---------------------------------------------------------------------------
@@ -157,6 +160,45 @@ def sessionScope() -> Generator[SASession, None, None]:
         raise
     finally:
         session.close()
+
+
+def save_event(event: dict) -> None:
+    """Сохраняет событие в таблицу ``events``.
+
+    При наличии полноценного окружения использует модели ``EventIn`` и
+    ``Event`` вместе с фабрикой ``SessionMaker``. В облегчённых сценариях
+    (например, в тестах) достаточно передать сессионную фабрику ``Session``
+    и функцию ``text`` для выполнения SQL‑вставки напрямую.
+    """
+
+    if {"EventIn", "Event", "SessionMaker"}.issubset(globals()):
+        evt = EventIn(**event)
+        with SessionMaker() as session:
+            session.add(Event(**evt.model_dump()))
+            session.commit()
+        return
+
+    session_factory = globals().get("Session")
+    if session_factory is None:
+        raise RuntimeError("Session factory not configured")
+
+    ctx = event.get("context")
+    with session_factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO events (type, created_by, assignee_id, chat_id, description,
+                                    context, event_time, remind_at, status)
+                VALUES (:type, :created_by, :assignee_id, :chat_id, :description,
+                        :context, :event_time, :remind_at, :status)
+                """
+            ),
+            {
+                **event,
+                "context": json.dumps(ctx) if isinstance(ctx, (dict, list)) else ctx,
+            },
+        )
+        session.commit()
 
 def persistEvent(evt: EventIn) -> None:
     model = Event(**evt.model_dump())
