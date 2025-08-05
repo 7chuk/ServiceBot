@@ -3,6 +3,7 @@ from aiogram.types import Update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from core.constants import BOT_ADMIN_ID
+from models.user import User
 
 class AccessMiddleware(BaseMiddleware):
     async def __call__(self, handler, event: Update, data: dict):
