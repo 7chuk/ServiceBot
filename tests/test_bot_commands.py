@@ -1,4 +1,4 @@
-import types
+import types  # needed for SimpleNamespace
 import asyncio
 from pathlib import Path
 from test_functions import load_funcs
