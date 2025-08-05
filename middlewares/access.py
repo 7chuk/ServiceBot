@@ -3,6 +3,7 @@ from aiogram.types import Update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from core.constants import BOT_ADMIN_ID
+from models.user import User
 
 class AccessMiddleware(BaseMiddleware):
     async def __call__(self, handler, event: Update, data: dict):
@@ -15,8 +16,8 @@ class AccessMiddleware(BaseMiddleware):
             return await handler(event, data)
 
         # Проверка доступа через БД
-        session: AsyncSession = data.get('session')  # сессия SQLAlchemy передается через data
-        if not session:
+        session = data.get("session")  # ожидаем AsyncSession под ключом 'session'
+        if not isinstance(session, AsyncSession):
             if hasattr(event, "message"):
                 await event.message.answer("⛔️ Доступ запрещён (ошибка проверки).")
             return
