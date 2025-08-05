@@ -73,8 +73,6 @@ def is_chatter(text):
     text = (text or "").lower().strip()
     return text in STOPWORDS or len(text) < 7
 
-
-log = setup_logger("moscos.bot", "bot.log")
 CONF = cfg()
 
 BOT = Bot(CONF.telegram.token,
