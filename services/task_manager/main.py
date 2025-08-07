@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
 services/task_manager/main.py
 
@@ -9,8 +7,8 @@ services/task_manager/main.py
 - Универсальный логгер через core.logger.setup_logger
 - Pydantic 2.x для валидации входящих событий
 - Ретраи при сбоях БД, DLQ для некорректных сообщений
-- Гибкий парсинг дат (ISO, DD.MM.YYYY HH:MM)
-- Автоматическое создание Kafka-топика
+- Гибкий парсинг дат (ISO, DD.MM.YYYY HH:MM, 'Z' → +00:00)
+- Автоматическое создание Kafka-топика(ов)
 - CamelCase-нейминг
 - Батч-коммиты + graceful shutdown без потери оффсетов
 
@@ -44,13 +42,14 @@ from sqlalchemy.orm import (
 from core.config import cfg
 from core.logger import setup_logger
 
-# Публичные объекты модуля
-__all__ = ["save_event"]
+# Публичные объекты модуля (для внешнего импорта и тестов)
+__all__ = ["EventIn", "Event", "save_event", "main"]
 
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────────────────────────────────────
 # Константы / конфигурация
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────────────────────────────────────
 appCfg = cfg()
+# отдельный файл лога не обязателен — если хочешь, укажи "task_manager.log"
 log = setup_logger(__name__)
 
 KAFKA_BROKERS: str = ",".join(appCfg.kafka.brokers)
@@ -61,28 +60,38 @@ DLQ_TOPIC: Optional[str] = (
 
 BATCH_SIZE: int = int(os.getenv("TASK_MANAGER_BATCH", 100))
 COMMIT_INTERVAL_S: float = float(os.getenv("TASK_MANAGER_COMMIT_INTERVAL", 5))
+GROUP_ID: str = os.getenv("KAFKA_GROUP_ID", "task_manager")
+AUTO_OFFSET_RESET: str = os.getenv("KAFKA_AUTO_OFFSET_RESET", "earliest")
+TOPIC_PARTITIONS: int = int(os.getenv("KAFKA_TOPIC_PARTITIONS", 3))
+TOPIC_REPLICATION: int = int(os.getenv("KAFKA_TOPIC_REPLICATION", 1))
 
-# ---------------------------------------------------------------------------
-# Автоматическое создание топика, если его нет
-# ---------------------------------------------------------------------------
-def ensureTopicExists(topic: str, num_partitions: int = 3, replication: int = 1) -> None:
+# ─────────────────────────────────────────────────────────────────────────────
+# Автоматическое создание топика(ов), если нет
+# ─────────────────────────────────────────────────────────────────────────────
+def ensureTopicExists(topic: str, num_partitions: int = TOPIC_PARTITIONS, replication: int = TOPIC_REPLICATION) -> None:
+    """Идемпотентно создаёт Kafka-топик, если он отсутствует."""
     admin = AdminClient({"bootstrap.servers": KAFKA_BROKERS})
     md = admin.list_topics(timeout=5)
     if topic in md.topics:
         return
-    log.warning("Kafka‑топик «%s» не найден – создаём…", topic)
+    log.warning("Kafka-топик «%s» не найден – создаём…", topic)
     fs = admin.create_topics([NewTopic(topic, num_partitions, replication)])
     try:
-        fs[topic].result()
-        log.info("Kafka‑топик «%s» создан.", topic)
+        fs[topic].result()  # блокируемся до результата
+        log.info("Kafka-топик «%s» создан.", topic)
     except KafkaException as exc:
-        if exc.args[0].code() == KafkaError.TOPIC_ALREADY_EXISTS:
+        # На некоторых кластерах вернётся ошибка, хотя топик уже появился/существует
+        try:
+            code = exc.args[0].code()
+        except Exception:
+            code = None
+        if code == KafkaError.TOPIC_ALREADY_EXISTS:
             return
         log.error("Не удалось создать топик «%s»: %s", topic, exc)
 
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────────────────────────────────────
 # SQLAlchemy — модель + подключение
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────────────────────────────────────
 Base = declarative_base()
 
 class Event(Base):
@@ -106,9 +115,9 @@ engine = create_engine(appCfg.db.sync_url, future=True, pool_pre_ping=True)
 SessionMaker = sessionmaker(engine, expire_on_commit=False)
 Base.metadata.create_all(engine, checkfirst=True)
 
-# ---------------------------------------------------------------------------
-# Pydantic‑схема
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────────────────────────────────────
+# Pydantic-схема
+# ─────────────────────────────────────────────────────────────────────────────
 class EventIn(BaseModel):
     type: str = Field(default="note")
     description: str
@@ -123,32 +132,36 @@ class EventIn(BaseModel):
     @field_validator("event_time", "remind_at", mode="before")
     @classmethod
     def parseDatetime(cls, value):
+        """Поддерживаем ISO-8601, '...Z', и русские форматы 'DD.MM.YYYY HH:MM' / 'DD.MM.YYYY'."""
         if not value:
             return None
         if isinstance(value, datetime):
             return value
-        value = str(value).strip()
-        # Если строка заканчивается на 'Z', а ДО этого нет +00:00
-        if value.endswith('Z'):
-            value = value[:-1]
-            if not re.search(r"[+-][0-9]{2}:[0-9]{2}$", value):
-                value = value + "+00:00"
-        # Удаляем лишние дублирующиеся +00:00
-        value = re.sub(r'(\+00:00){2,}$', '+00:00', value)
+
+        v = str(value).strip()
+        # Приводим 'Z' к ISO-зоне
+        if v.endswith("Z"):
+            v = v[:-1]
+            if not re.search(r"[+-]\d{2}:\d{2}$", v):
+                v = v + "+00:00"
+        # Удаляем дублирующиеся +00:00
+        v = re.sub(r"(\+00:00){2,}$", "+00:00", v)
+
         try:
-            return datetime.fromisoformat(value)
-        except ValueError as e:
-            log.warning("Datetime parse error: raw='%s', err=%s", value, e)
+            return datetime.fromisoformat(v)
+        except ValueError:
+            pass
+
         for fmt in ("%d.%m.%Y %H:%M", "%d.%m.%Y"):
             try:
-                return datetime.strptime(value, fmt)
+                return datetime.strptime(v, fmt)
             except ValueError:
                 continue
         raise ValueError(f"Unsupported datetime format: {value}")
 
-# ---------------------------------------------------------------------------
-# Помощники
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────────────────────────────────────
+# Утилиты БД
+# ─────────────────────────────────────────────────────────────────────────────
 @contextmanager
 def sessionScope() -> Generator[SASession, None, None]:
     session: SASession = SessionMaker()
@@ -161,75 +174,55 @@ def sessionScope() -> Generator[SASession, None, None]:
     finally:
         session.close()
 
-
-def save_event(event: dict) -> None:
-    """Сохраняет событие в таблицу ``events``.
-
-    При наличии полноценного окружения использует модели ``EventIn`` и
-    ``Event`` вместе с фабрикой ``SessionMaker``. В облегчённых сценариях
-    (например, в тестах) достаточно передать сессионную фабрику ``Session``
-    и функцию ``text`` для выполнения SQL‑вставки напрямую.
-    """
-
-    if {"EventIn", "Event", "SessionMaker"}.issubset(globals()):
-        evt = EventIn(**event)
-        with SessionMaker() as session:
-            session.add(Event(**evt.model_dump()))
-            session.commit()
+def persistEvents(events: list[EventIn]) -> None:
+    """Батч-сохранение: одна транзакция на пачку."""
+    if not events:
         return
-
-    session_factory = globals().get("Session")
-    if session_factory is None:
-        raise RuntimeError("Session factory not configured")
-
-    ctx = event.get("context")
-    with session_factory() as session:
-        session.execute(
-            text(
-                """
-                INSERT INTO events (type, created_by, assignee_id, chat_id, description,
-                                    context, event_time, remind_at, status)
-                VALUES (:type, :created_by, :assignee_id, :chat_id, :description,
-                        :context, :event_time, :remind_at, :status)
-                """
-            ),
-            {
-                **event,
-                "context": json.dumps(ctx) if isinstance(ctx, (dict, list)) else ctx,
-            },
-        )
-        session.commit()
-
-def persistEvent(evt: EventIn) -> None:
-    model = Event(**evt.model_dump())
+    models = [Event(**e.model_dump()) for e in events]
     delay = 1.0
     for attempt in range(5):
         try:
             with sessionScope() as s:
-                s.add(model)
-            log.debug("Событие сохранено: %s | %s", evt.type, evt.description)
+                s.add_all(models)
+            log.debug("Сохранено событий: %d", len(models))
             return
         except OperationalError as err:
             log.warning("БД недоступна (%s). Ретрай #%d через %.1fs", err, attempt + 1, delay)
             time.sleep(delay)
             delay *= 2
-    log.error("Не удалось сохранить событие после повторов.")
+    log.error("Не удалось сохранить события после повторов (%d шт.).", len(models))
 
+def persistEvent(evt: EventIn) -> None:
+    """Сохранение одного события (используется при дрене буфера на shutdown)."""
+    persistEvents([evt])
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DLQ
+# ─────────────────────────────────────────────────────────────────────────────
 def makeProducer() -> Optional[Producer]:
     return Producer({"bootstrap.servers": KAFKA_BROKERS}) if DLQ_TOPIC else None
 
 def sendToDlq(prod: Optional[Producer], raw: bytes, errMsg: str) -> None:
-    if not prod:
+    if not prod or not DLQ_TOPIC:
         return
     try:
-        prod.produce(DLQ_TOPIC, key="bad_event", value=json.dumps({"error": errMsg, "payload": raw.decode()}))
+        payload = {"error": errMsg, "payload": raw.decode("utf-8", "replace")}
+        prod.produce(DLQ_TOPIC, key="bad_event", value=json.dumps(payload, ensure_ascii=False))
         prod.flush()
     except KafkaException as exc:
         log.error("DLQ send error: %s", exc)
 
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────────────────────────────────────
+# Совместимость/утилита для внешних вызовов
+# ─────────────────────────────────────────────────────────────────────────────
+def save_event(event: dict) -> None:
+    """Вставка события извне (например, из тестов) через ORM-путь."""
+    evt = EventIn(**event)
+    persistEvent(evt)
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Главный процесс
-# ---------------------------------------------------------------------------
+# ─────────────────────────────────────────────────────────────────────────────
 running: bool = True
 
 def shutdown(_sig, _frame):
@@ -241,13 +234,16 @@ def main() -> None:
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
 
+    # Гарантируем наличие рабочих топиков
     ensureTopicExists(TASKS_TOPIC)
+    if DLQ_TOPIC:
+        ensureTopicExists(DLQ_TOPIC)
 
     consumer = Consumer(
         {
             "bootstrap.servers": KAFKA_BROKERS,
-            "group.id": "task_manager",
-            "auto.offset.reset": "earliest",
+            "group.id": GROUP_ID,
+            "auto.offset.reset": AUTO_OFFSET_RESET,
             "enable.auto.commit": False,
         }
     )
@@ -273,20 +269,20 @@ def main() -> None:
             try:
                 buf.append(EventIn.model_validate_json(rawVal))
             except (json.JSONDecodeError, ValidationError) as exc:
-                log.warning("Invalid message (DLQ): %s", exc)
+                log.warning("Invalid message → DLQ: %s", exc)
                 sendToDlq(producer, rawVal, str(exc))
 
+            # Флашим по размеру батча или по таймеру
             if buf and (len(buf) >= BATCH_SIZE or time.time() - lastCommit >= COMMIT_INTERVAL_S):
-                for ev in buf:
-                    persistEvent(ev)
+                persistEvents(buf)
                 buf.clear()
                 consumer.commit(asynchronous=False)
                 lastCommit = time.time()
 
     finally:
+        # Дреним остатки
         if buf:
-            for ev in buf:
-                persistEvent(ev)
+            persistEvents(buf)
             consumer.commit(asynchronous=False)
         consumer.close()
         if producer:

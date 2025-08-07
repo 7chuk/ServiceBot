@@ -1,5 +1,12 @@
--- ===================== ENUM =========================
+-- =============================================================================
+-- MOSCOS service bot — schema_full.sql (fresh project, no migrations)
+-- =============================================================================
 
+-- ───────────────────────────── Extensions ─────────────────────────────
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE EXTENSION IF NOT EXISTS unaccent;
+
+-- ───────────────────────────── Enums ──────────────────────────────────
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'event_type') THEN
@@ -16,8 +23,14 @@ BEGIN
   END IF;
 END$$;
 
--- ===================== USERS =========================
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'event_status') THEN
+    CREATE TYPE event_status AS ENUM ('pending', 'active', 'done', 'failed', 'canceled');
+  END IF;
+END$$;
 
+-- ───────────────────────────── Users ──────────────────────────────────
 CREATE TABLE IF NOT EXISTS users (
     id         BIGINT PRIMARY KEY,     -- Telegram user_id
     username   TEXT,
@@ -26,44 +39,37 @@ CREATE TABLE IF NOT EXISTS users (
     joined_at  TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
--- ===================== CHATS =========================
-
+-- ───────────────────────────── Chats ──────────────────────────────────
 CREATE TABLE IF NOT EXISTS chats (
     id         BIGINT PRIMARY KEY,     -- Telegram chat_id
     title      TEXT,
     profile    TEXT,                   -- специализация/отдел/проект
     created_at TIMESTAMPTZ DEFAULT now()
 );
-
 CREATE INDEX IF NOT EXISTS idx_chats_profile ON chats(profile);
 
--- ===================== USERS — CHATS =========================
-
+-- ───────────────────────────── Users<->Chats ──────────────────────────
 CREATE TABLE IF NOT EXISTS users_chats (
     user_id     BIGINT REFERENCES users(id) ON DELETE CASCADE,
     chat_id     BIGINT REFERENCES chats(id) ON DELETE CASCADE,
     last_active TIMESTAMPTZ DEFAULT now(),
     PRIMARY KEY (user_id, chat_id)
 );
-
 CREATE INDEX IF NOT EXISTS idx_users_chats_user ON users_chats(user_id);
 CREATE INDEX IF NOT EXISTS idx_users_chats_chat ON users_chats(chat_id);
 
--- ===================== CONTEXTS (топики внутри чатов) =========================
-
+-- ───────────────────────────── Contexts (threads) ─────────────────────
 CREATE TABLE IF NOT EXISTS context (
     context_id   SERIAL PRIMARY KEY,
     chat_id      BIGINT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-    thread_id    BIGINT,                         -- id топика Telegram (message_thread_id), если есть
-    topic        TEXT,                           -- Название топика ("папки")
-    profile      TEXT,                           -- профиль топика, если отличается от общего чата
+    thread_id    BIGINT,                         -- Telegram message_thread_id
+    topic        TEXT,                           -- Название «папки»
+    profile      TEXT,                           -- профиль топика
     last_message TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
-
 CREATE INDEX IF NOT EXISTS idx_context_thread ON context(chat_id, thread_id);
 
--- ===================== RESPONSIBILITIES =========================
-
+-- ───────────────────────────── Responsibilities ───────────────────────
 CREATE TABLE IF NOT EXISTS responsibilities (
   id          SERIAL PRIMARY KEY,
   user_id     BIGINT REFERENCES users(id) ON DELETE CASCADE,
@@ -72,64 +78,271 @@ CREATE TABLE IF NOT EXISTS responsibilities (
   created_at  TIMESTAMPTZ DEFAULT now()
 );
 
--- ===================== TASKS =========================
-
+-- ───────────────────────────── Tasks (optional legacy) ────────────────
+-- Статус унифицирован с event_status, чтобы не плодить разные перечни
 CREATE TABLE IF NOT EXISTS tasks (
     task_id      SERIAL PRIMARY KEY,
     author_id    BIGINT REFERENCES users(id) NOT NULL,
     executor_id  BIGINT REFERENCES users(id),
     message_id   BIGINT NOT NULL,
-    chat_id      BIGINT NOT NULL REFERENCES chats(id),
+    chat_id      BIGINT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
     message_text TEXT NOT NULL,
     deadline     TIMESTAMPTZ,
-    status       VARCHAR(20) DEFAULT 'pending',
-    context_id   BIGINT REFERENCES context(context_id),
-    created_at   TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    status       event_status DEFAULT 'pending',
+    context_id   BIGINT REFERENCES context(context_id) ON DELETE SET NULL,
+    created_at   TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    updated_at   TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
-
+CREATE UNIQUE INDEX IF NOT EXISTS ux_tasks_chat_message ON tasks(chat_id, message_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+CREATE INDEX IF NOT EXISTS idx_tasks_deadline ON tasks(deadline);
 
--- ===================== EVENTS (универсальный поток событий) =========================
-
+-- ───────────────────────────── Events (универсальный поток) ───────────
 CREATE TABLE IF NOT EXISTS events (
     id          SERIAL PRIMARY KEY,
-    type        event_type NOT NULL,
-    created_by  BIGINT REFERENCES users(id),
-    assignee_id BIGINT REFERENCES users(id),
-    chat_id     BIGINT REFERENCES chats(id),
-    context_id  BIGINT REFERENCES context(context_id), -- связь с топиком
+    type        event_type    NOT NULL,
+    status      event_status  DEFAULT 'active',
+
+    created_by  BIGINT REFERENCES users(id) ON DELETE SET NULL,
+    assignee_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+    chat_id     BIGINT REFERENCES chats(id) ON DELETE CASCADE,
+    context_id  BIGINT REFERENCES context(context_id) ON DELETE SET NULL,
+
     description TEXT NOT NULL,
     context     JSONB,
-    event_time  TIMESTAMPTZ,
-    remind_at   TIMESTAMPTZ,
-    status      VARCHAR(32) DEFAULT 'active',
-    comment     TEXT,
+
+    event_time  TIMESTAMPTZ,               -- когда само событие
+    remind_at   TIMESTAMPTZ,               -- когда напоминать
+    auto_deadline_interval INTERVAL,       -- авто-дедлайн (если remind_at не указан)
+
     complexity  complexity,
-    auto_deadline_interval INTERVAL,
-    created_at  TIMESTAMPTZ DEFAULT now()
+    comment     TEXT,
+
+    created_at  TIMESTAMPTZ DEFAULT now(),
+    updated_at  TIMESTAMPTZ DEFAULT now(),
+    completed_at TIMESTAMPTZ               -- ставится при status='done'
 );
 
-CREATE INDEX IF NOT EXISTS idx_events_status ON events(status);
-CREATE INDEX IF NOT EXISTS idx_events_assignee ON events(assignee_id);
-CREATE INDEX IF NOT EXISTS idx_events_chat ON events(chat_id);
-CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
-CREATE INDEX IF NOT EXISTS idx_events_context ON events(context_id);
+-- Индексы по частым выборкам
+CREATE INDEX IF NOT EXISTS idx_events_status        ON events(status);
+CREATE INDEX IF NOT EXISTS idx_events_assignee      ON events(assignee_id);
+CREATE INDEX IF NOT EXISTS idx_events_chat          ON events(chat_id);
+CREATE INDEX IF NOT EXISTS idx_events_type          ON events(type);
+CREATE INDEX IF NOT EXISTS idx_events_context       ON events(context_id);
+CREATE INDEX IF NOT EXISTS idx_events_chat_type     ON events(chat_id, type);
+CREATE INDEX IF NOT EXISTS idx_events_remind_at     ON events(remind_at);
+CREATE INDEX IF NOT EXISTS idx_events_completed_at  ON events(completed_at);
 
--- ===================== ПРИМЕР ДОБАВЛЕНИЯ ЧАТОВ =========================
+-- Поиск по описанию (FTS + ILIKE ускорение)
+CREATE INDEX IF NOT EXISTS idx_events_desc_fts
+  ON events USING GIN (to_tsvector('russian', unaccent(coalesce(description, ''))));
+CREATE INDEX IF NOT EXISTS idx_events_desc_trgm
+  ON events USING GIN (description gin_trgm_ops);
 
+-- ───────────────────────────── Knowledge Base ──────────────────────────
+CREATE TABLE IF NOT EXISTS knowledge_base (
+    id              SERIAL PRIMARY KEY,
+    question        TEXT NOT NULL,                       -- условие/вопрос/ситуация
+    solution        TEXT NOT NULL,                       -- готовое решение
+    tags            TEXT[] DEFAULT '{}',                 -- ключевые слова
+    related_event_id INT REFERENCES events(id) ON DELETE SET NULL,
+    related_task_id  INT REFERENCES tasks(task_id) ON DELETE SET NULL,
+    author_id       BIGINT REFERENCES users(id) ON DELETE SET NULL,
+    created_at      TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
 
+CREATE INDEX IF NOT EXISTS idx_kb_tags
+  ON knowledge_base USING GIN (tags);
+CREATE INDEX IF NOT EXISTS idx_kb_question_fts
+  ON knowledge_base USING GIN (to_tsvector('russian', unaccent(coalesce(question, ''))));
+CREATE INDEX IF NOT EXISTS idx_kb_solution_fts
+  ON knowledge_base USING GIN (to_tsvector('russian', unaccent(coalesce(solution, ''))));
+CREATE INDEX IF NOT EXISTS idx_kb_solution_trgm
+  ON knowledge_base USING GIN (solution gin_trgm_ops);
+
+-- Лог использования подсказок БЗ для аналитики
+CREATE TABLE IF NOT EXISTS knowledge_hits (
+    id         SERIAL PRIMARY KEY,
+    kb_id      INT REFERENCES knowledge_base(id) ON DELETE CASCADE,
+    chat_id    BIGINT REFERENCES chats(id) ON DELETE CASCADE,
+    user_id    BIGINT REFERENCES users(id) ON DELETE SET NULL,
+    event_id   INT REFERENCES events(id) ON DELETE SET NULL,
+    accepted   BOOLEAN,                          -- пользователь принял решение или нет
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_kh_kb    ON knowledge_hits(kb_id);
+CREATE INDEX IF NOT EXISTS idx_kh_chat  ON knowledge_hits(chat_id);
+CREATE INDEX IF NOT EXISTS idx_kh_user  ON knowledge_hits(user_id);
+
+-- ───────────────────────────── Views (быстрые выборки) ─────────────────
+CREATE OR REPLACE VIEW v_tasks_active AS
+SELECT id, created_by, assignee_id, chat_id, context_id, description, remind_at, status, created_at, updated_at
+FROM events
+WHERE type='task' AND status IN ('active','pending');
+
+CREATE OR REPLACE VIEW v_reminders_active AS
+SELECT id, created_by, assignee_id, chat_id, context_id, description, remind_at, status, created_at, updated_at
+FROM events
+WHERE type='reminder' AND status='active';
+
+-- ───────────────────────────── Helper functions ────────────────────────
+
+-- Быстрый поиск по БЗ (FTS + trigram), с оценкой релевантности
+CREATE OR REPLACE FUNCTION kb_search(q TEXT, lim INT DEFAULT 5)
+RETURNS TABLE(id INT, question TEXT, solution TEXT, rank REAL)
+LANGUAGE sql STABLE AS $$
+    WITH qv AS (
+        SELECT plainto_tsquery('russian', unaccent(q)) AS tsq
+    )
+    SELECT k.id,
+           k.question,
+           k.solution,
+           (ts_rank_cd(to_tsvector('russian', unaccent(k.question)), qv.tsq) * 0.6 +
+            ts_rank_cd(to_tsvector('russian', unaccent(k.solution)), qv.tsq) * 0.4 +
+            GREATEST(similarity(k.question, q), similarity(k.solution, q)) * 0.5) AS rank
+    FROM knowledge_base k, qv
+    WHERE to_tsvector('russian', unaccent(k.question)) @@ qv.tsq
+       OR to_tsvector('russian', unaccent(k.solution)) @@ qv.tsq
+       OR k.question ILIKE '%'||q||'%' OR k.solution ILIKE '%'||q||'%'
+    ORDER BY rank DESC
+    LIMIT lim;
+$$;
+
+-- Логирование использования записи БЗ (для аналитики)
+CREATE OR REPLACE FUNCTION kb_log_hit(p_kb_id INT, p_chat BIGINT, p_user BIGINT, p_event INT, p_accepted BOOLEAN)
+RETURNS VOID
+LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO knowledge_hits(kb_id, chat_id, user_id, event_id, accepted)
+    VALUES (p_kb_id, p_chat, p_user, p_event, p_accepted);
+END;
+$$;
+
+-- Upsert связи user<->chat при активности
+CREATE OR REPLACE FUNCTION upsert_users_chats(p_user BIGINT, p_chat BIGINT)
+RETURNS VOID
+LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO users_chats(user_id, chat_id, last_active)
+    VALUES (p_user, p_chat, now())
+    ON CONFLICT (user_id, chat_id)
+    DO UPDATE SET last_active = EXCLUDED.last_active;
+END;
+$$;
+
+-- ───────────────────────────── Triggers (Events) ───────────────────────
+
+-- 1) BEFORE INSERT/UPDATE: timestamps + completed_at при переходе в done
+CREATE OR REPLACE FUNCTION trg_events_timestamps()
+RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        NEW.created_at := COALESCE(NEW.created_at, now());
+        NEW.updated_at := COALESCE(NEW.updated_at, NEW.created_at);
+        IF NEW.status = 'done' AND NEW.completed_at IS NULL THEN
+            NEW.completed_at := now();
+        END IF;
+    ELSIF TG_OP = 'UPDATE' THEN
+        NEW.updated_at := now();
+        IF NEW.status = 'done' AND (OLD.status IS DISTINCT FROM 'done') THEN
+            NEW.completed_at := now();
+        ELSIF NEW.status IS DISTINCT FROM 'done' AND OLD.status = 'done' THEN
+            NEW.completed_at := NULL;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_events_timestamps_biu
+BEFORE INSERT OR UPDATE ON events
+FOR EACH ROW EXECUTE FUNCTION trg_events_timestamps();
+
+-- 2) BEFORE INSERT: авто-расчёт remind_at по auto_deadline_interval (если не задан)
+CREATE OR REPLACE FUNCTION trg_events_autodeadline()
+RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.remind_at IS NULL AND NEW.auto_deadline_interval IS NOT NULL THEN
+        NEW.remind_at := COALESCE(NEW.event_time, NEW.created_at, now()) + NEW.auto_deadline_interval;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_events_autodeadline_bi
+BEFORE INSERT ON events
+FOR EACH ROW EXECUTE FUNCTION trg_events_autodeadline();
+
+-- 3) AFTER INSERT: апдейт активности users_chats для created_by и assignee_id
+CREATE OR REPLACE FUNCTION trg_events_touch_activity()
+RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.created_by IS NOT NULL THEN
+        PERFORM upsert_users_chats(NEW.created_by, NEW.chat_id);
+    END IF;
+    IF NEW.assignee_id IS NOT NULL THEN
+        PERFORM upsert_users_chats(NEW.assignee_id, NEW.chat_id);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER trg_events_touch_activity_ai
+AFTER INSERT ON events
+FOR EACH ROW EXECUTE FUNCTION trg_events_touch_activity();
+
+-- 4) AFTER INSERT: обновление «последнего сообщения» в контексте
+CREATE OR REPLACE FUNCTION trg_events_touch_context()
+RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.context_id IS NOT NULL THEN
+        UPDATE context SET last_message = now() WHERE context_id = NEW.context_id;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER trg_events_touch_context_ai
+AFTER INSERT ON events
+FOR EACH ROW EXECUTE FUNCTION trg_events_touch_context();
+
+-- ───────────────────────────── Triggers (Tasks) ────────────────────────
+CREATE OR REPLACE FUNCTION trg_tasks_timestamps()
+RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        NEW.created_at := COALESCE(NEW.created_at, now());
+        NEW.updated_at := COALESCE(NEW.updated_at, NEW.created_at);
+    ELSIF TG_OP = 'UPDATE' THEN
+        NEW.updated_at := now();
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_tasks_timestamps_biu
+BEFORE INSERT OR UPDATE ON tasks
+FOR EACH ROW EXECUTE FUNCTION trg_tasks_timestamps();
+
+-- ───────────────────────────── Seed chats (пример) ─────────────────────
 INSERT INTO chats (id, title, profile) VALUES
-  (1001661365884, 'Офис менеджеры', 'сервис'),
-  (1001493878427, 'Руководство', 'управление'),
-  (1001881293994, 'Менеджеры проектов', 'проекты'),
-  (1001740989505, 'Проектировщики', 'разработка'),
-  (1002349031389, 'Отчет по работам', 'отчеты'),
-  (1001457326458, 'Общий чат болталка', 'говорим')
+  (-1001661365884, 'Офис менеджеры',        'main'),
+  (-1001493878427, 'Руководство',           'head'),
+  (-1001881293994, 'Project Manager',       'pm'),
+  (-1002349031389, 'Отчет по работам',      'bild'),
+  (-1001740989505, 'Проектный отдел',       'project'),
+  (-1001457326458, 'Общий чат',             'cowork')
 ON CONFLICT (id) DO NOTHING;
 
--- ===================== ПРИМЕР ДОБАВЛЕНИЯ ТОПИКОВ (папок) =========================
--- После первого запуска добавь вручную:
+-- Пример добавления топика:
 -- INSERT INTO context (chat_id, thread_id, topic, profile)
--- VALUES (1001661365884, 42, 'Входящие заявки', 'сервис');
+-- VALUES (-1001661365884, 42, 'Входящие заявки', 'сервис');
 
--- ===================== END =========================
+-- =============================================================================
+-- END
+-- =============================================================================
