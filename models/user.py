@@ -1,3 +1,5 @@
+# models/user.py
+
 from sqlalchemy import Column, BigInteger, String, DateTime, func
 from sqlalchemy.orm import declarative_base
 
