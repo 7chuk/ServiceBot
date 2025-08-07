@@ -6,6 +6,22 @@
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 CREATE EXTENSION IF NOT EXISTS unaccent;
 
+-- ─────────────────────── IMMUTABLE-обёртки для unaccent ───────────────
+-- Нужны для выражений в индексах (Postgres требует IMMUTABLE)
+CREATE OR REPLACE FUNCTION public.unaccent_immutable(text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$ SELECT unaccent('unaccent', $1) $$;
+
+CREATE OR REPLACE FUNCTION public.unaccent_immutable(regdictionary, text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$ SELECT unaccent($1, $2) $$;
+
 -- ───────────────────────────── Enums ──────────────────────────────────
 DO $$
 BEGIN
@@ -23,10 +39,25 @@ BEGIN
   END IF;
 END$$;
 
+-- Основной статус событий (добавлен 'notified')
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'event_status') THEN
-    CREATE TYPE event_status AS ENUM ('pending', 'active', 'done', 'failed', 'canceled');
+    CREATE TYPE event_status AS ENUM ('pending', 'active', 'notified', 'done', 'failed', 'canceled');
+  END IF;
+END$$;
+
+-- На случай, если тип уже существовал без 'notified'
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'event_status')
+     AND NOT EXISTS (
+        SELECT 1 FROM pg_enum e
+        JOIN pg_type t ON t.oid = e.enumtypid
+        WHERE t.typname = 'event_status' AND e.enumlabel = 'notified'
+     )
+  THEN
+    ALTER TYPE event_status ADD VALUE 'notified' AFTER 'active';
   END IF;
 END$$;
 
@@ -135,7 +166,7 @@ CREATE INDEX IF NOT EXISTS idx_events_completed_at  ON events(completed_at);
 
 -- Поиск по описанию (FTS + ILIKE ускорение)
 CREATE INDEX IF NOT EXISTS idx_events_desc_fts
-  ON events USING GIN (to_tsvector('russian', unaccent(coalesce(description, ''))));
+  ON events USING GIN (to_tsvector('russian', public.unaccent_immutable(coalesce(description, ''))));
 CREATE INDEX IF NOT EXISTS idx_events_desc_trgm
   ON events USING GIN (description gin_trgm_ops);
 
@@ -154,9 +185,9 @@ CREATE TABLE IF NOT EXISTS knowledge_base (
 CREATE INDEX IF NOT EXISTS idx_kb_tags
   ON knowledge_base USING GIN (tags);
 CREATE INDEX IF NOT EXISTS idx_kb_question_fts
-  ON knowledge_base USING GIN (to_tsvector('russian', unaccent(coalesce(question, ''))));
+  ON knowledge_base USING GIN (to_tsvector('russian', public.unaccent_immutable(coalesce(question, ''))));
 CREATE INDEX IF NOT EXISTS idx_kb_solution_fts
-  ON knowledge_base USING GIN (to_tsvector('russian', unaccent(coalesce(solution, ''))));
+  ON knowledge_base USING GIN (to_tsvector('russian', public.unaccent_immutable(coalesce(solution, ''))));
 CREATE INDEX IF NOT EXISTS idx_kb_solution_trgm
   ON knowledge_base USING GIN (solution gin_trgm_ops);
 
@@ -171,19 +202,19 @@ CREATE TABLE IF NOT EXISTS knowledge_hits (
     created_at TIMESTAMPTZ DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_kh_kb    ON knowledge_hits(kb_id);
-CREATE INDEX IF NOT EXISTS idx_kh_chat  ON knowledge_hits(chat_id);
+Create INDEX IF NOT EXISTS idx_kh_chat  ON knowledge_hits(chat_id);
 CREATE INDEX IF NOT EXISTS idx_kh_user  ON knowledge_hits(user_id);
 
 -- ───────────────────────────── Views (быстрые выборки) ─────────────────
 CREATE OR REPLACE VIEW v_tasks_active AS
 SELECT id, created_by, assignee_id, chat_id, context_id, description, remind_at, status, created_at, updated_at
 FROM events
-WHERE type='task' AND status IN ('active','pending');
+WHERE type = 'task' AND status IN ('active','pending');
 
 CREATE OR REPLACE VIEW v_reminders_active AS
 SELECT id, created_by, assignee_id, chat_id, context_id, description, remind_at, status, created_at, updated_at
 FROM events
-WHERE type='reminder' AND status='active';
+WHERE type = 'reminder' AND status = 'active';
 
 -- ───────────────────────────── Helper functions ────────────────────────
 
@@ -192,17 +223,17 @@ CREATE OR REPLACE FUNCTION kb_search(q TEXT, lim INT DEFAULT 5)
 RETURNS TABLE(id INT, question TEXT, solution TEXT, rank REAL)
 LANGUAGE sql STABLE AS $$
     WITH qv AS (
-        SELECT plainto_tsquery('russian', unaccent(q)) AS tsq
+        SELECT plainto_tsquery('russian', public.unaccent_immutable(q)) AS tsq
     )
     SELECT k.id,
            k.question,
            k.solution,
-           (ts_rank_cd(to_tsvector('russian', unaccent(k.question)), qv.tsq) * 0.6 +
-            ts_rank_cd(to_tsvector('russian', unaccent(k.solution)), qv.tsq) * 0.4 +
+           (ts_rank_cd(to_tsvector('russian', public.unaccent_immutable(k.question)), qv.tsq) * 0.6 +
+            ts_rank_cd(to_tsvector('russian', public.unaccent_immutable(k.solution)), qv.tsq) * 0.4 +
             GREATEST(similarity(k.question, q), similarity(k.solution, q)) * 0.5) AS rank
     FROM knowledge_base k, qv
-    WHERE to_tsvector('russian', unaccent(k.question)) @@ qv.tsq
-       OR to_tsvector('russian', unaccent(k.solution)) @@ qv.tsq
+    WHERE to_tsvector('russian', public.unaccent_immutable(k.question)) @@ qv.tsq
+       OR to_tsvector('russian', public.unaccent_immutable(k.solution)) @@ qv.tsq
        OR k.question ILIKE '%'||q||'%' OR k.solution ILIKE '%'||q||'%'
     ORDER BY rank DESC
     LIMIT lim;

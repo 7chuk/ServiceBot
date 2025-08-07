@@ -1,14 +1,21 @@
 """
-services/nlp/main.py  ·  v2.1.1
+services/nlp/main.py  ·  v2.1.2
 ────────────────────────────────
  • async Kafka → OpenAI (JSON-mode с фоллбэком) → Kafka
  • Pydantic-2.x (pattern вместо regex)
  • Проброс Kafka key, аккуратные коммиты, расширенные логи
+ • Убран неподдерживаемый параметр AIOKafkaProducer(batch_size)
+ • Гарантированное закрытие producer/consumer при любых падениях
 """
 
 from __future__ import annotations
 
-import asyncio, json, logging, os, signal, sys
+import asyncio
+import json
+import logging
+import os
+import signal
+import sys
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Optional
@@ -97,9 +104,7 @@ async def _ask_llm(prompt: str, text: str) -> Optional[str]:
     Встроен экспоненциальный backoff.
     """
     delay = LLM_BASE_DELAY
-
-    # Сначала пробуем JSON-mode; если он не поддержан, отключим.
-    use_json_mode = True
+    use_json_mode = True  # сперва пробуем JSON-mode
 
     for attempt in range(1, LLM_RETRIES + 1):
         try:
@@ -122,9 +127,7 @@ async def _ask_llm(prompt: str, text: str) -> Optional[str]:
             if "response_format" in str(e):
                 log.warning("JSON-mode unsupported by model → fallback to plain text")
                 use_json_mode = False
-                # без sleep, сразу следующая попытка
                 continue
-            # Иная 400-ошибка → обычная ветка ретраев
             log.warning("OpenAI 400 attempt %s/%s: %s → wait %.1fs",
                         attempt, LLM_RETRIES, e.__class__.__name__, delay)
 
@@ -136,7 +139,6 @@ async def _ask_llm(prompt: str, text: str) -> Optional[str]:
             log.error("OpenAI fatal: %s", fatal)
             break
 
-        # общий бэкофф
         if attempt == LLM_RETRIES:
             break
         await asyncio.sleep(delay)
@@ -212,21 +214,8 @@ async def run():
     in_topic  = conf.kafka.topics.raw
     out_topic = conf.kafka.topics.tasks
 
-    consumer = AIOKafkaConsumer(
-        in_topic,
-        bootstrap_servers=conf.kafka.brokers,
-        group_id=GROUP_ID,
-        enable_auto_commit=False,     # сами решаем когда коммитить
-        auto_offset_reset="earliest",
-    )
-    producer = AIOKafkaProducer(
-        bootstrap_servers=conf.kafka.brokers,
-        acks="all",                   # надёжнее
-        linger_ms=20,
-        batch_size=32_768,
-        compression_type="gzip",      # меньше трафика
-    )
-
+    consumer: Optional[AIOKafkaConsumer] = None
+    producer: Optional[AIOKafkaProducer] = None
     sem = asyncio.Semaphore(LLM_CONCURRENCY)
     stop_evt = asyncio.Event()
 
@@ -236,16 +225,38 @@ async def run():
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, partial(_stop, sig))
-
-    await consumer.start()
-    await producer.start()
-    log.info(
-        "NLP-svc started. group=%s, in=%s, out=%s, concurrency=%d, retries=%d",
-        GROUP_ID, in_topic, out_topic, LLM_CONCURRENCY, LLM_RETRIES
-    )
+        try:
+            loop.add_signal_handler(sig, partial(_stop, sig))
+        except NotImplementedError:
+            # На случай нестандартных рантаймов
+            pass
 
     try:
+        # Создаём объекты в try, чтобы при любом эксепшене попасть в finally
+        consumer = AIOKafkaConsumer(
+            in_topic,
+            bootstrap_servers=conf.kafka.brokers,
+            group_id=GROUP_ID,
+            enable_auto_commit=False,     # сами решаем, когда коммитить
+            auto_offset_reset="earliest",
+        )
+        producer = AIOKafkaProducer(
+            bootstrap_servers=conf.kafka.brokers,
+            acks="all",                   # надёжнее
+            linger_ms=20,
+            compression_type="gzip",      # меньше трафика
+        )
+
+        # Запуск
+        await consumer.start()
+        await producer.start()
+
+        log.info(
+            "NLP-svc started. group=%s, in=%s, out=%s, concurrency=%d, retries=%d",
+            GROUP_ID, in_topic, out_topic, LLM_CONCURRENCY, LLM_RETRIES
+        )
+
+        # Основной цикл обработки
         while not stop_evt.is_set():
             # Читаем батчами для эффективности
             batches = await consumer.getmany(timeout_ms=1000, max_records=100)
@@ -256,13 +267,13 @@ async def run():
 
             # Важно: помним key каждого исходного сообщения (если он есть),
             # чтобы сохранить партиционирование/идемпотентность downstream.
-            for tp, recs in batches.items():
+            for _tp, recs in batches.items():
                 for rec in recs:
                     try:
                         src = json.loads(rec.value.decode("utf-8"))
                     except Exception as e:
                         log.error("Bad JSON from Kafka: %s", e)
-                        # пропускаем «битое» сообщение и коммитим его
+                        # пропускаем «битое» сообщение
                         continue
 
                     tasks.append(asyncio.create_task(
@@ -281,15 +292,42 @@ async def run():
                 continue
 
             results = await asyncio.gather(*tasks, return_exceptions=True)
+
             # Коммитим, только если все обработались успешно (True)
-            if all(isinstance(r, bool) and r for r in results):
+            all_ok = True
+            for r in results:
+                if isinstance(r, Exception):
+                    log.error("Task raised: %s", r)
+                    all_ok = False
+                elif not (isinstance(r, bool) and r):
+                    all_ok = False
+
+            if all_ok:
                 await consumer.commit()
-            # Иначе не коммитим — «плохие» сообщения будут перечитаны
+            # иначе не коммитим — «плохие» сообщения будут перечитаны
+
+    except Exception as err:
+        # Ловим всё, чтобы гарантировать очистку ресурсов
+        log.exception("Fatal error in run(): %s", err)
+        raise
     finally:
         log.info("Closing clients…")
-        await producer.stop()
-        await consumer.stop()
-        await openai_client.aclose()
+        # Останавливаем producer/consumer, если они были созданы
+        if producer is not None:
+            try:
+                await producer.stop()
+            except Exception:
+                pass
+        if consumer is not None:
+            try:
+                await consumer.stop()
+            except Exception:
+                pass
+        # Закрываем httpx клиент OpenAI
+        try:
+            await openai_client.aclose()
+        except Exception:
+            pass
         log.info("Shutdown complete.")
 
 # ───────────────────── 7) Entry point ─────────────────────────── #
@@ -297,5 +335,6 @@ async def run():
 if __name__ == "__main__":
     try:
         asyncio.run(run())
-    except RuntimeError as err:
-        log.error(err)
+    except Exception as err:
+        # Финальный лог, если что-то упало до входа в цикл
+        log.error("Service terminated: %s", err)

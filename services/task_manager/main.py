@@ -54,9 +54,9 @@ log = setup_logger(__name__)
 
 KAFKA_BROKERS: str = ",".join(appCfg.kafka.brokers)
 TASKS_TOPIC: str = appCfg.kafka.topics.tasks
-DLQ_TOPIC: Optional[str] = (
-    f"{appCfg.kafka.topics.events}.dlq" if os.getenv("ENABLE_DLQ", "1") == "1" else None
-)
+
+notif_topic = appCfg.kafka.topics.notifications
+dlq_topic = f"{notif_topic}.dlq" if os.getenv("ENABLE_DLQ", "1") == "1" else None
 
 BATCH_SIZE: int = int(os.getenv("TASK_MANAGER_BATCH", 100))
 COMMIT_INTERVAL_S: float = float(os.getenv("TASK_MANAGER_COMMIT_INTERVAL", 5))
