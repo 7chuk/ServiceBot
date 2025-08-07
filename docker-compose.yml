@@ -1,5 +1,3 @@
-version: "3.9"
-
 name: moscos-service-bot
 
 x-python-env: &python-env
