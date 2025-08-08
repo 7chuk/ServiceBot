@@ -64,9 +64,11 @@ from middlewares.access import AccessMiddleware
 # Хэндлер справки (на отдельном роутере)
 try:
     from handlers.help import router as help_router
+    from handlers.admin import router as admin_router
 except Exception:
     # запасной путь, если структура пакетов иная
-    from services.bot.handlers.help import router as help_router  # type: ignore
+    from services.bot.handlers.help import router as help_router
+    from services.bot.handlers.admin import router as admin_router
 
 # Доп. роутеры базы знаний (если уже добавлены в проект)
 try:
@@ -75,7 +77,6 @@ try:
 except Exception:
     admin_kb_router = None
     auto_kb_router = None
-
 
 BOT_VERSION = "1.7.0"
 log = setup_logger("moscos.bot", "bot.log")
@@ -1071,16 +1072,34 @@ class DBSessionMiddleware:
 async def ensure_schema_patches():
     """Мини-патчи схемы, чтобы не падать (лучше оформить миграцией Alembic)."""
     async with ENGINE.begin() as conn:
-        # для leaderboard_job и mark_status
+        # уже есть:
         await conn.execute(sql("ALTER TABLE events ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ"))
-        # индекс для быстрого поиска задач по чату/типу
-        await conn.execute(
-            sql("CREATE INDEX IF NOT EXISTS idx_events_chat_type ON events(chat_id, type)")
-        )
+        await conn.execute(sql("CREATE INDEX IF NOT EXISTS idx_events_chat_type ON events(chat_id, type)"))
 
+        # гарантируем структуру users/chats/users_chats
+        await conn.execute(sql("ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT"))
+        await conn.execute(sql("ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name TEXT"))
+        await conn.execute(sql("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_name TEXT"))
+        await conn.execute(sql("ALTER TABLE users ADD COLUMN IF NOT EXISTS registered_at TIMESTAMPTZ DEFAULT now()"))
+
+        await conn.execute(sql("ALTER TABLE chats ADD COLUMN IF NOT EXISTS profile TEXT DEFAULT ''"))
+
+        await conn.execute(sql("""
+            CREATE TABLE IF NOT EXISTS users_chats (
+                user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,
+                chat_id BIGINT REFERENCES chats(id) ON DELETE CASCADE,
+                last_active TIMESTAMPTZ,
+                PRIMARY KEY (user_id, chat_id)
+            )
+        """))
 
 SCHED = AsyncIOScheduler(timezone=now_msk().tzinfo)
 
+HINTS = [
+    "Держи задачи короткими и конкретными.",
+    "Старайся всегда указывать исполнителя и дедлайн.",
+    "Проверяй просрочки каждое утро.",
+]
 
 async def startup():
     global BOT_USERNAME, BOT_USER_ID
@@ -1135,6 +1154,7 @@ def build_dispatcher() -> Dispatcher:
 
     # основные роутеры
     dp.include_router(help_router)
+    dp.include_router(admin_router)
     if admin_kb_router:
         dp.include_router(admin_kb_router)  # /addsolution …
     if auto_kb_router:

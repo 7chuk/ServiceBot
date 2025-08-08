@@ -1,46 +1,35 @@
-from aiogram import BaseMiddleware
-from sqlalchemy import select
-from core.constants import BOT_ADMIN_ID
-from models.user import User
-import logging
+#middlewares/access.py
 
-log = logging.getLogger("moscos.bot")
+from aiogram import BaseMiddleware
+from aiogram.types import Update
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text as sql
+from core.constants import BOT_ADMIN_ID
 
 class AccessMiddleware(BaseMiddleware):
-    async def __call__(self, handler, event, data):
-        user = getattr(event, "from_user", None)
-        if not user:
-            return  # Не обрабатываем сервисные события
-
-        # Пропускать только админа
-        if user.id == BOT_ADMIN_ID:
+    async def __call__(self, handler, event: Update, data: dict):
+        u = getattr(event, "from_user", None)
+        if not u:
+            # сервисные апдейты пропускаем
             return await handler(event, data)
 
-        session = data.get("session")
-        if session is None:
-            log.error("[AccessMiddleware] Нет сессии для проверки доступа!")
+        # всегда пропускать админа
+        if u.id == BOT_ADMIN_ID:
+            return await handler(event, data)
+
+        session: AsyncSession | None = data.get("session")
+        if not isinstance(session, AsyncSession):
             if hasattr(event, "message"):
-                await event.message.answer("⛔️ Доступ запрещён (ошибка проверки).")
-            elif hasattr(event, "answer"):
-                await event.answer("⛔️ Доступ запрещён (ошибка проверки).", show_alert=True)
+                await event.message.answer("⛔️ Доступ запрещён (нет соединения с БД).")
             return
 
-        # Проверяем пользователя по id
-        q = await session.execute(select(User).where(User.user_id == user.id))
-        user_row = q.scalar_one_or_none()
-        if not user_row:
+        exists = (await session.execute(
+            sql("SELECT 1 FROM users WHERE id=:uid"), {"uid": u.id}
+        )).scalar()
+
+        if not exists:
             if hasattr(event, "message"):
                 await event.message.answer("⛔️ Доступ только для зарегистрированных пользователей.")
-            elif hasattr(event, "answer"):
-                await event.answer("⛔️ Доступ только для зарегистрированных пользователей.", show_alert=True)
             return
-
-        # (Если понадобится проверка роли)
-        # if user_row.role not in ("admin", "user"):
-        #     if hasattr(event, "message"):
-        #         await event.message.answer("⛔️ Недостаточно прав.")
-        #     elif hasattr(event, "answer"):
-        #         await event.answer("⛔️ Недостаточно прав.", show_alert=True)
-        #     return
 
         return await handler(event, data)
