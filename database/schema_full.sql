@@ -7,7 +7,7 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 CREATE EXTENSION IF NOT EXISTS unaccent;
 
 -- ─────────────────────── IMMUTABLE-обёртки для unaccent ───────────────
--- Нужны для выражений в индексах (Postgres требует IMMUTABLE)
+-- (Postgres требует IMMUTABLE для выражений в индексах)
 CREATE OR REPLACE FUNCTION public.unaccent_immutable(text)
 RETURNS text
 LANGUAGE sql
@@ -26,9 +26,7 @@ AS $$ SELECT unaccent($1, $2) $$;
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'event_type') THEN
-        CREATE TYPE event_type AS ENUM (
-            'task', 'reminder', 'note', 'meeting', 'deadline', 'discussion', 'followup'
-        );
+        CREATE TYPE event_type AS ENUM ('task', 'reminder', 'note', 'meeting', 'deadline', 'discussion', 'followup');
     END IF;
 END$$;
 
@@ -39,7 +37,7 @@ BEGIN
   END IF;
 END$$;
 
--- Основной статус событий (добавлен 'notified')
+-- Основной статус событий (включая 'notified')
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'event_status') THEN
@@ -52,7 +50,8 @@ DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'event_status')
      AND NOT EXISTS (
-        SELECT 1 FROM pg_enum e
+        SELECT 1
+        FROM pg_enum e
         JOIN pg_type t ON t.oid = e.enumtypid
         WHERE t.typname = 'event_status' AND e.enumlabel = 'notified'
      )
@@ -98,7 +97,11 @@ CREATE TABLE IF NOT EXISTS context (
     profile      TEXT,                           -- профиль топика
     last_message TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Быстрая адресация по чату и топику + защита от дублей по thread_id
 CREATE INDEX IF NOT EXISTS idx_context_thread ON context(chat_id, thread_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_context_chat_thread
+  ON context(chat_id, thread_id) WHERE thread_id IS NOT NULL;
 
 -- ───────────────────────────── Responsibilities ───────────────────────
 CREATE TABLE IF NOT EXISTS responsibilities (
@@ -125,7 +128,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at   TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_tasks_chat_message ON tasks(chat_id, message_id);
-CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+CREATE INDEX IF NOT EXISTS idx_tasks_status   ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_deadline ON tasks(deadline);
 
 -- ───────────────────────────── Events (универсальный поток) ───────────
@@ -136,11 +139,17 @@ CREATE TABLE IF NOT EXISTS events (
 
     created_by  BIGINT REFERENCES users(id) ON DELETE SET NULL,
     assignee_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
-    chat_id     BIGINT REFERENCES chats(id) ON DELETE CASCADE,
+    chat_id     BIGINT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
     context_id  BIGINT REFERENCES context(context_id) ON DELETE SET NULL,
 
     description TEXT NOT NULL,
     context     JSONB,
+
+    -- Источник (для дедупликации и трассировки)
+    src_bot_id     BIGINT,
+    src_chat_id    BIGINT,
+    src_thread_id  BIGINT,
+    src_message_id BIGINT,
 
     event_time  TIMESTAMPTZ,               -- когда само событие
     remind_at   TIMESTAMPTZ,               -- когда напоминать
@@ -154,6 +163,11 @@ CREATE TABLE IF NOT EXISTS events (
     completed_at TIMESTAMPTZ               -- ставится при status='done'
 );
 
+-- Инварианты источника: если src_chat_id задан — он должен совпадать с chat_id
+ALTER TABLE events
+  ADD CONSTRAINT IF NOT EXISTS chk_events_src_chat
+  CHECK (src_chat_id IS NULL OR src_chat_id = chat_id);
+
 -- Индексы по частым выборкам
 CREATE INDEX IF NOT EXISTS idx_events_status        ON events(status);
 CREATE INDEX IF NOT EXISTS idx_events_assignee      ON events(assignee_id);
@@ -164,24 +178,49 @@ CREATE INDEX IF NOT EXISTS idx_events_chat_type     ON events(chat_id, type);
 CREATE INDEX IF NOT EXISTS idx_events_remind_at     ON events(remind_at);
 CREATE INDEX IF NOT EXISTS idx_events_completed_at  ON events(completed_at);
 
+-- Частые фильтры в бот-командах
+CREATE INDEX IF NOT EXISTS idx_events_chat_type_status
+  ON events(chat_id, type, status);
+CREATE INDEX IF NOT EXISTS idx_events_chat_assignee_status
+  ON events(chat_id, assignee_id, status);
+
+-- Дедуп исходных сообщений: одно событие на один Telegram message в рамках чата/топика
+CREATE UNIQUE INDEX IF NOT EXISTS ux_events_src_msg
+  ON events(chat_id, src_thread_id, src_message_id)
+  WHERE src_message_id IS NOT NULL;
+
 -- Поиск по описанию (FTS + ILIKE ускорение)
 CREATE INDEX IF NOT EXISTS idx_events_desc_fts
   ON events USING GIN (to_tsvector('russian', public.unaccent_immutable(coalesce(description, ''))));
 CREATE INDEX IF NOT EXISTS idx_events_desc_trgm
   ON events USING GIN (description gin_trgm_ops);
 
+-- ───────────────────────────── Notifications (лог напоминаний) ────────
+CREATE TABLE IF NOT EXISTS notifications (
+    id           SERIAL PRIMARY KEY,
+    event_id     INT REFERENCES events(id) ON DELETE CASCADE,
+    kind         TEXT NOT NULL DEFAULT 'due',          -- due | hour_before | custom
+    channel      TEXT NOT NULL DEFAULT 'telegram',
+    delivered    BOOLEAN NOT NULL DEFAULT FALSE,
+    delivered_at TIMESTAMPTZ,
+    payload      JSONB,
+    created_at   TIMESTAMPTZ DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_notif_event       ON notifications(event_id);
+CREATE INDEX IF NOT EXISTS idx_notif_delivered   ON notifications(delivered);
+CREATE INDEX IF NOT EXISTS idx_notif_delivered_at ON notifications(delivered_at);
+
 -- ───────────────────────────── Knowledge Base ──────────────────────────
 CREATE TABLE IF NOT EXISTS knowledge_base (
-    id              SERIAL PRIMARY KEY,
-    question        TEXT NOT NULL,                       -- условие/вопрос/ситуация
-    solution        TEXT NOT NULL,                       -- готовое решение
-    tags            TEXT[] DEFAULT '{}',                 -- ключевые слова
+    id               SERIAL PRIMARY KEY,
+    question         TEXT NOT NULL,                       -- условие/вопрос/ситуация
+    solution         TEXT NOT NULL,                       -- готовое решение
+    tags             TEXT[] DEFAULT '{}',                 -- ключевые слова
     related_event_id INT REFERENCES events(id) ON DELETE SET NULL,
     related_task_id  INT REFERENCES tasks(task_id) ON DELETE SET NULL,
-    author_id       BIGINT REFERENCES users(id) ON DELETE SET NULL,
-    created_at      TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    author_id        BIGINT REFERENCES users(id) ON DELETE SET NULL,
+    created_at       TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
-
 CREATE INDEX IF NOT EXISTS idx_kb_tags
   ON knowledge_base USING GIN (tags);
 CREATE INDEX IF NOT EXISTS idx_kb_question_fts
@@ -202,7 +241,7 @@ CREATE TABLE IF NOT EXISTS knowledge_hits (
     created_at TIMESTAMPTZ DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_kh_kb    ON knowledge_hits(kb_id);
-Create INDEX IF NOT EXISTS idx_kh_chat  ON knowledge_hits(chat_id);
+CREATE INDEX IF NOT EXISTS idx_kh_chat  ON knowledge_hits(chat_id);
 CREATE INDEX IF NOT EXISTS idx_kh_user  ON knowledge_hits(user_id);
 
 -- ───────────────────────────── Views (быстрые выборки) ─────────────────
@@ -261,7 +300,43 @@ BEGIN
 END;
 $$;
 
--- ───────────────────────────── Triggers (Events) ───────────────────────
+-- ───────────────────── Triggers (Events) — служебные ──────────────────
+
+-- 0) BEFORE INSERT/UPDATE: валидация консистентности чата и контекста, нормализация src_*
+CREATE OR REPLACE FUNCTION trg_events_validate()
+RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+DECLARE
+    ctx_chat BIGINT;
+BEGIN
+    -- если есть контекст, chat_id должен совпадать с chat_id контекста
+    IF NEW.context_id IS NOT NULL THEN
+        SELECT c.chat_id INTO ctx_chat FROM context c WHERE c.context_id = NEW.context_id;
+        IF ctx_chat IS NULL THEN
+            RAISE EXCEPTION 'Context % not found', NEW.context_id;
+        END IF;
+        IF NEW.chat_id IS DISTINCT FROM ctx_chat THEN
+            RAISE EXCEPTION 'events.chat_id (%) must equal context.chat_id (%) for context_id=%',
+                NEW.chat_id, ctx_chat, NEW.context_id;
+        END IF;
+        -- если не задан src_thread_id, возьмём из контекста
+        IF NEW.src_thread_id IS NULL THEN
+            SELECT c.thread_id INTO NEW.src_thread_id FROM context c WHERE c.context_id = NEW.context_id;
+        END IF;
+    END IF;
+
+    -- нормализуем src_chat_id
+    IF NEW.src_chat_id IS NULL THEN
+        NEW.src_chat_id := NEW.chat_id;
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_events_validate_biu
+BEFORE INSERT OR UPDATE ON events
+FOR EACH ROW EXECUTE FUNCTION trg_events_validate();
 
 -- 1) BEFORE INSERT/UPDATE: timestamps + completed_at при переходе в done
 CREATE OR REPLACE FUNCTION trg_events_timestamps()
@@ -341,7 +416,7 @@ CREATE TRIGGER trg_events_touch_context_ai
 AFTER INSERT ON events
 FOR EACH ROW EXECUTE FUNCTION trg_events_touch_context();
 
--- ───────────────────────────── Triggers (Tasks) ────────────────────────
+-- ────────────────────────── Triggers (Tasks legacy) ────────────────────
 CREATE OR REPLACE FUNCTION trg_tasks_timestamps()
 RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
@@ -359,6 +434,24 @@ $$;
 CREATE TRIGGER trg_tasks_timestamps_biu
 BEFORE INSERT OR UPDATE ON tasks
 FOR EACH ROW EXECUTE FUNCTION trg_tasks_timestamps();
+
+-- ─────────────── AFTER INSERT notifications: пометить событие notified ─────────
+CREATE OR REPLACE FUNCTION trg_notifications_flag_event()
+RETURNS TRIGGER
+LANGUAGE plpgsql AS $$
+BEGIN
+    -- помечаем событие notified для основной доставки (kind='due'), если оно ещё активно
+    IF NEW.delivered = TRUE AND COALESCE(NEW.kind, 'due') = 'due' THEN
+        UPDATE events SET status = 'notified'
+        WHERE id = NEW.event_id AND status = 'active';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER trg_notifications_flag_event_ai
+AFTER INSERT ON notifications
+FOR EACH ROW EXECUTE FUNCTION trg_notifications_flag_event();
 
 -- ───────────────────────────── Seed chats (пример) ─────────────────────
 INSERT INTO chats (id, title, profile) VALUES
