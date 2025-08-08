@@ -30,6 +30,5 @@ htmlcov/
 .nox/
 .pytest_cache/
 
-# Секретные ключи и дампы
-database/dump.sql
-database/dump.example.sql
+
+

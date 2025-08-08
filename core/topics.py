@@ -8,7 +8,7 @@ class Topic(str, Enum):
     TASKS = "tasks"                # доменные события по задачам
     NOTIFICATIONS = "notifications"  # что бот должен отправить в Telegram
     DLQ = "dlq"                    # невалидные/ошибочные сообщения
-    EVENTS = "events"              # опционально, если нужна общая шина
+    # EVENTS = "events"              # опционально, если нужна общая шина
 
 class EventType(str, Enum):
     """Типы событий внутри payload (value['type'])."""

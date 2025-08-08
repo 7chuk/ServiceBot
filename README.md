@@ -1,6 +1,6 @@
 # MOSCOS service bot 🐙
 
-Версия: **1.6.0** *(2025-08-08)*
+Версия: **1.6.2** *(2025-08-08)*
 
 ## Описание проекта
 
@@ -47,23 +47,24 @@ MOSCOS service bot
 │   ├── logger.py
 │   └── topics.py
 │
+├── database
+│   └── schema_full.sql
+│
 ├── handlers
-│   └── admin.py
+│   ├── admin.py
+│   └── auto_knowledge.py
 │   
 ├── middlewares
-│   └── admin.py
+│   └── aaccess.py
 │   
 ├── models
+│   ├── knowledge_base.py
 │   └── user.py
 │  
-├── database
-│   ├── init.sql
-│   ├── init_events.sql
-│   ├── upgrade_events.sql
-│   └── upgrade_personal.sql
-│
 ├── services
 │   ├── bot
+│   │   ├── handlers
+│   │   │    └── help.py
 │   │   ├── Dockerfile
 │   │   ├── main.py
 │   │   └── requirements.txt
@@ -180,6 +181,10 @@ Install development dependencies and run the test suite:
 pip install -r requirements-dev.txt && pytest
 ```
 ## Лог изменений
+
+### Версия 1.6.2
+
+* Исправлены ошибки, мелкие улучшения
 
 ### Версия 1.6
 

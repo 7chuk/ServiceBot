@@ -3,7 +3,7 @@ name: moscos-service-bot
 x-python-env: &python-env
   TZ: Europe/Moscow
   PYTHONUNBUFFERED: "1"
-  # дефолты для сервиса; .env перекроет при наличии
+  PYTHONPATH: /app
   KAFKA_BROKERS: kafka:9092
   POSTGRES_HOST: postgres
   POSTGRES_PORT: "5432"
