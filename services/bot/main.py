@@ -12,9 +12,7 @@ import asyncio
 import contextlib
 import html
 import json
-import logging
 import random
-import re
 import socket
 import time
 from collections import deque
@@ -876,42 +874,52 @@ async def register_task(m: Message, t: LLMTask):
         pending_state[k] = {"task": t, "last_msg_time": now_ts, "asked": True}
         return await m.answer("Нужна конкретика по задаче: что сделать? Пример: «Сверстать отчёт по проекту А»")
 
-    # Дедлайн → ISO
-    if t.remind_at:
-        parsed = parse_deadline(t.remind_at)
-        if not parsed:
-            pending_state[k] = {"task": t, "last_msg_time": now_ts, "asked": True}
-            return await m.answer("Не понял дедлайн. Укажи дату/время: «сегодня 17:00», «до пятницы», «15.08 09:30».")
-        t.remind_at = parsed
+    warnings: list[str] = []
+
+    # Дедлайн → ISO (по возможности)
+    remind_at_raw = (t.remind_at or "").strip()
+    if remind_at_raw:
+        parsed = parse_deadline(remind_at_raw)
+        if parsed:
+            t.remind_at = parsed
+        else:
+            warnings.append(f"не распознал дедлайн «{remind_at_raw}»")
+            t.remind_at = None
+    else:
+        t.remind_at = None
 
     # Исполнитель
     assignee_id = None
-    uname = (t.assignee_username or "").strip().lower()
-    ME_SYNONYMS = {"", "мне", "я", "сам", "сама", "себе", "myself", "self"}
-    if uname in ME_SYNONYMS:
+    assignee_raw = (t.assignee_username or "").strip()
+    uname = assignee_raw.lower()
+    ME_SYNONYMS = {"мне", "я", "сам", "сама", "себе", "myself", "self"}
+    if not assignee_raw or uname in ME_SYNONYMS:
         assignee_id = uid
-    elif uname:
-        if uname.startswith("@"):
-            uname = uname[1:]
+    else:
+        lookup = uname[1:] if uname.startswith("@") else uname
         async with db() as s:
-            row = await s.execute(sql("SELECT id FROM users WHERE LOWER(username)=:u"), {"u": uname})
+            row = await s.execute(sql("SELECT id FROM users WHERE LOWER(username)=:u"), {"u": lookup})
         row = row.first()
-        assignee_id = row[0] if row else None
-
-    if not t.remind_at:
-        pending_state[k] = {"task": t, "last_msg_time": now_ts, "asked": True}
-        return await m.answer("🕒 Когда дедлайн? Например: «сегодня 17:00», «завтра 10:00», «до пятницы».")
-    if assignee_id is None and not (t.assignee_username or "").strip():
-        pending_state[k] = {"task": t, "last_msg_time": now_ts, "asked": True}
-        return await m.answer("Кто исполнитель? Напиши «@username» или «мне».")
-    if assignee_id is None:
-        available = await get_active_usernames(m.chat.id)
-        pending_state[k] = {"task": t, "last_msg_time": now_ts, "asked": True}
-        hint = f"\nДоступные: {', '.join(available[:10])}" if available else ""
-        return await m.answer("Не нашёл такого пользователя. Укажи «@username» или «мне»." + hint)
+        if row:
+            assignee_id = row[0]
+        else:
+            warnings.append(f"не нашёл пользователя «{assignee_raw}»")
 
     # Всё ок — публикуем событие
     pending_state.pop(k, None)
+
+    context_meta = {
+        "bot_id": BOT_USER_ID,
+        "src_chat_id": m.chat.id,
+        "src_thread_id": getattr(m, "message_thread_id", None),
+        "src_message_id": m.message_id,
+    }
+    if assignee_raw:
+        context_meta["assignee_username_raw"] = assignee_raw
+    if remind_at_raw:
+        context_meta["remind_at_raw"] = remind_at_raw
+    if warnings:
+        context_meta["warnings"] = warnings
 
     payload = {
         "type": t.type,
@@ -922,20 +930,31 @@ async def register_task(m: Message, t: LLMTask):
         "remind_at": t.remind_at,  # ISO
         "status": "active",
         # Метаданные источника — для дедупликации и привязки к контексту
-        "context": {
-            "bot_id": BOT_USER_ID,
-            "src_chat_id": m.chat.id,
-            "src_thread_id": getattr(m, "message_thread_id", None),
-            "src_message_id": m.message_id,
-        },
+        "context": context_meta,
     }
     await safe_kafka_send(CONF.kafka.topics.tasks, payload)
 
     # Ответ
-    dt_human = datetime.fromisoformat(t.remind_at).strftime("%d.%m %H:%M")
     desc = html.escape(desc_raw)
-    user = html.escape(await tag(assignee_id))
-    await m.answer(f"🆕 {desc} {user} (до {dt_human})")
+    reply_parts = [f"🆕 {desc}"]
+    if assignee_id:
+        reply_parts.append(html.escape(await tag(assignee_id)))
+    elif assignee_raw:
+        reply_parts.append(html.escape(assignee_raw))
+    else:
+        reply_parts.append("без исполнителя")
+
+    if t.remind_at:
+        dt_human = datetime.fromisoformat(t.remind_at).strftime("%d.%m %H:%M")
+        reply_parts.append(f"до {dt_human}")
+    else:
+        reply_parts.append("без дедлайна")
+
+    if warnings:
+        escaped_warnings = "; ".join(html.escape(w) for w in warnings)
+        reply_parts.append("⚠️ " + escaped_warnings)
+
+    await m.answer(" ".join(reply_parts))
 
 
 ###############################################################################

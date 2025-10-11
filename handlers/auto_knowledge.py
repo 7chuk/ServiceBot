@@ -1,6 +1,6 @@
 # handlers/auto_knowledge.py
 
-from aiogram import Router, types, F
+from aiogram import Router, types
 from services.knowledge import search_knowledge
 from sqlalchemy.ext.asyncio import AsyncSession
 
