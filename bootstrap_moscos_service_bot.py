@@ -13,9 +13,9 @@ docker‑compose.yml и т.д.  Существующие файлы не тро
 from __future__ import annotations
 
 import argparse
-import json
+import json  # noqa: F401  # используется в шаблонах кода при генерации
 import datetime as dt
-import logging
+import logging  # noqa: F401  # используется в шаблонах кода при генерации
 import textwrap
 from pathlib import Path
 
