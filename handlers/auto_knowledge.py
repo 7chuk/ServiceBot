@@ -1,18 +1,24 @@
 # handlers/auto_knowledge.py
-
+from __future__ import annotations
 from aiogram import Router, types
-from services.knowledge import search_knowledge
 from sqlalchemy.ext.asyncio import AsyncSession
+from services.knowledge import search_knowledge
 
 router = Router()
 
 @router.message()
 async def suggest_knowledge(m: types.Message, session: AsyncSession):
-    text = m.text.lower()
-    # Примитивный поиск — ищем по части текста
+    text = (m.text or m.caption or "").strip()
+    if len(text) < 12:
+        return
     found = await search_knowledge(session, text)
-    if found:
-        solutions = "\n\n".join(
-            f"💡 <b>{kb.question}</b>\n{kb.solution}" for kb in found
-        )
-        await m.reply(f"Найдено решение из базы знаний:\n\n{solutions}", parse_mode="HTML")
+    if not found:
+        return
+    parts = []
+    for kb in found[:3]:
+        parts.append(f"💡 <b>{kb.question}</b>\n{kb.solution}")
+    await m.reply(
+        "Нашлось в базе знаний:\n\n" + "\n\n".join(parts),
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )

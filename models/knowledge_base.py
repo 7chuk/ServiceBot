@@ -1,5 +1,4 @@
 # models/knowledge_base.py
-
 from sqlalchemy import Column, Integer, BigInteger, Text, ARRAY, TIMESTAMP, func
 from sqlalchemy.orm import declarative_base
 

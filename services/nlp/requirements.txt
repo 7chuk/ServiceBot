@@ -1,7 +1,13 @@
-openai==1.23.0
-#confluent-kafka==2.4.0
-pytz>=2024.1,<2025.0
 aiokafka==0.10.0
-pydantic==2.7.1
 httpx==0.27.0
+openai==1.23.0
+pydantic==2.7.3
 python-dotenv==1.0.1
+pytz>=2024.1,<2025.0
+SQLAlchemy==2.0.31
+asyncpg==0.29.0
+PyYAML==6.0.2
+dateparser==1.2.0
+pytesseract==0.3.10
+Pillow==10.4.0
+pdfminer.six==20231228

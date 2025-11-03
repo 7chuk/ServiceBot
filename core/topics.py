@@ -3,15 +3,12 @@ from __future__ import annotations
 from enum import Enum
 
 class Topic(str, Enum):
-    """Физические Kafka-топики."""
-    RAW = "raw"                    # bot → nlp (сырой текст/команды)
-    TASKS = "tasks"                # доменные события по задачам
-    NOTIFICATIONS = "notifications"  # что бот должен отправить в Telegram
-    DLQ = "dlq"                    # невалидные/ошибочные сообщения
-    # EVENTS = "events"              # опционально, если нужна общая шина
+    RAW = "raw"
+    TASKS = "tasks"
+    NOTIFICATIONS = "notifications"
+    DLQ = "dlq"
 
 class EventType(str, Enum):
-    """Типы событий внутри payload (value['type'])."""
     TASK_CREATED = "task_created"
     TASK_UPDATED = "task_updated"
     TASK_COMPLETED = "task_completed"

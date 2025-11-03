@@ -4,7 +4,7 @@ Bootstrap MOSCOS service bot **in‑place**
 
 Запускайте из корня существующего проекта (где уже лежит этот файл).
 Создаёт/дополняет подпапки:  services/, database/, README.md, .env.example,
-docker‑compose.yml и т.д.  Существующие файлы не трогает без --force.
+docker‑compose.yml и т.д.  Существующие файлы не трогает без --force.
 
 Пример:
     python bootstrap_moscos_service_bot.py           # заполняет текущий каталог

@@ -1,0 +1,84 @@
+# config/app.yaml
+
+app:
+  version: "v1.7.0"
+
+telegram:
+  hub_chat_id: -1003180148751
+  token_env: "TELEGRAM_TOKEN"
+  token: null
+  inbound_chats: []
+  allow_topic_autocreate: false
+
+  # Описание топиков по chat_id → thread_id
+  topics:
+    "-1003180148751":
+      "2":
+        name: "Проектирование"
+        description: "Обсуждаем проектирование"
+        category_key: "design"
+        legacy_chat_id: null
+      "3":
+        name: "Строительство"
+        description: "Обсуждаем строительство"
+        category_key: "smr"
+        legacy_chat_id: null
+      "4":
+        name: "Обследование"
+        description: "Обсуждаем обследование"
+        category_key: "survey"
+        legacy_chat_id: null
+      "5":
+        name: "Планирование СМР"
+        description: "Обсуждаем планирование СМР"
+        category_key: "smr"
+        legacy_chat_id: null
+
+  # Укороченная форма — если нужно только описание (бот тоже синхронизирует)
+  topic_descriptions: {}
+
+kafka:
+  brokers: "kafka:9092"
+  client_id: "moscos"
+  group_suffix: "dev"
+  topics:
+    raw: "raw.telegram_messages"
+    nlp_classified: "nlp.classified"
+    tasks_events: "tasks.events"
+    notifications: "notifications.outbound"
+    dlq: "dlq"
+
+database:
+  dsn: "postgres://moscos:moscos@postgres:5432/moscos"
+  host: "postgres"
+  port: 5432
+  user: "moscos"
+  password: "moscos"
+  db: "moscos"
+
+openai:
+  key_env: "OPENAI_API_KEY"
+  model: "gpt-4o-mini"
+  embedding_model: "text-embedding-3-small"
+
+patterns:
+  letter3: "(?<![#\\w])([A-ZА-Я]\\d{3})(?![\\w])"
+  numeric: "(?<![#\\w])(\\d{4,5})(?![\\w])"
+  mufta: "(?i)\\bM\\d{1,3}\\b"
+  docs: "(?i)\\b(ИД|РД|ЛКС|КГС|МГГТ|ТУ|ОДН|ВК|ТК)\\b"
+
+features:
+  memory_length: 1000
+  coach_mode: true
+  auto_assign: true
+  ocr_enabled: true
+  typing_simulate: true
+
+crm:
+  enabled: false
+  system: "yii1"
+  dsn: "mysql://user:pass@mysql:3306/crm"
+  base_url: "https://crm.local"
+
+time:
+  default_timezone: "Europe/Moscow"

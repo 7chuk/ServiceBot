@@ -1,3 +1,4 @@
+# test_kafka_integration.py
 from pathlib import Path
 import json
 import logging

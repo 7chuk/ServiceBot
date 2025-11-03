@@ -1,3 +1,5 @@
+# test_bot_commands.py
+
 import types  # needed for SimpleNamespace
 import asyncio
 from pathlib import Path

@@ -1,19 +1,14 @@
 FROM python:3.12-slim
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc libc6-dev libpq-dev tesseract-ocr libtesseract-dev \
+ && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-
-# Копируем и устанавливаем зависимости
 COPY services/nlp/requirements.txt ./services/nlp/requirements.txt
 RUN pip install --no-cache-dir -r services/nlp/requirements.txt
 
-# Копируем исходники
 COPY . .
-
-# Устанавливаем PYTHONPATH
-ENV PYTHONPATH=/app
-
-# Устанавливаем рабочую директорию для запуска
 WORKDIR /app/services/nlp
-
-# Запускаем сервис
 CMD ["python", "main.py"]

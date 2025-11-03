@@ -40,35 +40,40 @@ bridge — Сервис интеграции с MySQL-CRM: принимает с
 
 ```text
 MOSCOS service bot
+├── config
+│   └── app.yaml
 ├── core
 │   ├── __init__.py
 │   ├── config.py
 │   ├── constants.py
 │   ├── logger.py
 │   └── topics.py
-│
 ├── database
 │   └── schema_full.sql
-│
 ├── handlers
 │   ├── admin.py
 │   └── auto_knowledge.py
-│   
 ├── middlewares
-│   └── aaccess.py
-│   
+│   └── access.py
 ├── models
 │   ├── knowledge_base.py
 │   └── user.py
-│  
 ├── services
 │   ├── bot
-│   │   ├── handlers
-│   │   │    └── help.py
 │   │   ├── Dockerfile
 │   │   ├── main.py
-│   │   └── requirements.txt
+│   │   ├── requirements.txt
+│   │   └── handlers
+│   │        ├── help.py
+│   │        └── __init__.py
 │   ├── nlp
+│   │   ├── Dockerfile
+│   │   ├── main.py
+│   │   ├── ocr.py
+│   │   ├── entities.py
+│   │   ├── procurement.py
+│   │   └── requirements.txt
+│   ├── projector
 │   │   ├── Dockerfile
 │   │   ├── main.py
 │   │   └── requirements.txt
@@ -84,16 +89,11 @@ MOSCOS service bot
 │       ├── Dockerfile
 │       ├── main.py
 │       └── requirements.txt
-│
-├── tests
-│   ├── test_bot_commands.py
-│   ├── test_functions.py
-│   └── test_kafka_integration.py
-│
-├── bootstrap_moscos_service_bot.py
-├── docker-compose.yml
-├── requirements-dev.txt
-└── .env.example
+├── services
+│   └── knowledge.py
+├── docker-compose.yml        
+├── .env.example              
+└── README.md                 
 ```
 
 ## Быстрый старт
